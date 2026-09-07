@@ -1,0 +1,389 @@
+<?php
+/**
+ * Plugin Name:       Saddle – Control Your Site with AI (MCP Server)
+ * Plugin URI:        https://plugpress.co/saddle/
+ * Description:       Self-hosted MCP server for WordPress. Tiered, default-safe, approval-gated access to posts, pages, and media for AI agents — with no third-party credential custody.
+ * Version:           1.0.0
+ * Requires at least: 6.9
+ * Requires PHP:      7.4
+ * Author:            PlugPress
+ * Author URI:        https://plugpress.co
+ * License:           GPL-2.0-or-later
+ * License URI:       https://www.gnu.org/licenses/gpl-2.0.html
+ * Text Domain:       saddle
+ * Domain Path:       /languages
+ *
+ * @package Saddle
+ */
+
+defined( 'ABSPATH' ) || exit;
+
+define( 'SADDLE_VERSION', '1.0.0' );
+define( 'SADDLE_FILE', __FILE__ );
+define( 'SADDLE_DIR', plugin_dir_path( __FILE__ ) );
+define( 'SADDLE_URL', plugin_dir_url( __FILE__ ) );
+define( 'SADDLE_MIN_WP', '6.9' );
+// The admin app's extension-contract version (admin/src/extensions.js).
+// Deliberately decoupled from SADDLE_VERSION: addons feature-detect this
+// constant (never a plugin-version floor), and it bumps ONLY on breaking
+// changes to the wp.hooks seams or the ui context object.
+define( 'SADDLE_SHELL_VERSION', 1 );
+
+/**
+ * Load plugin classes.
+ *
+ * Note: Saddle_Ecosystem is intentionally NOT loaded — it is parked Phase 3
+ * scope (see https://github.com/plugpressco/saddle/issues/12). Do not require it without reopening that decision.
+ */
+require_once SADDLE_DIR . 'includes/class-saddle-builders.php';
+require_once SADDLE_DIR . 'includes/class-saddle-tree.php';
+require_once SADDLE_DIR . 'includes/class-saddle-blocks-tree.php';
+require_once SADDLE_DIR . 'includes/class-saddle-blocks-author.php';
+require_once SADDLE_DIR . 'includes/class-saddle-blocks-schema.php';
+require_once SADDLE_DIR . 'includes/class-saddle-recipes.php';
+require_once SADDLE_DIR . 'includes/class-saddle-blocks-echo.php';
+require_once SADDLE_DIR . 'includes/lint/interface-saddle-lint-accessor.php';
+require_once SADDLE_DIR . 'includes/lint/interface-saddle-lint-style-accessor.php';
+require_once SADDLE_DIR . 'includes/lint/class-saddle-lint.php';
+require_once SADDLE_DIR . 'includes/lint/class-saddle-lint-rule.php';
+require_once SADDLE_DIR . 'includes/lint/class-saddle-lint-color.php';
+require_once SADDLE_DIR . 'includes/lint/class-saddle-lint-gutenberg-accessor.php';
+require_once SADDLE_DIR . 'includes/lint/rules/class-rule-empty-title.php';
+require_once SADDLE_DIR . 'includes/lint/rules/class-rule-button-contrast.php';
+require_once SADDLE_DIR . 'includes/lint/rules/class-rule-ghost-button.php';
+require_once SADDLE_DIR . 'includes/lint/rules/class-rule-double-background.php';
+require_once SADDLE_DIR . 'includes/lint/rules/class-rule-mixed-accents.php';
+require_once SADDLE_DIR . 'includes/lint/rules/class-rule-unaligned-buttons.php';
+require_once SADDLE_DIR . 'includes/lint/rules/class-rule-section-padding.php';
+require_once SADDLE_DIR . 'includes/lint/rules/class-rule-single-column-flow.php';
+require_once SADDLE_DIR . 'includes/lint/rules/class-rule-featured-plan.php';
+require_once SADDLE_DIR . 'includes/lint/rules/class-rule-text-contrast.php';
+require_once SADDLE_DIR . 'includes/lint/rules/class-rule-missing-alt.php';
+require_once SADDLE_DIR . 'includes/lint/rules/class-rule-heading-order.php';
+require_once SADDLE_DIR . 'includes/render/interface-saddle-render-accessor.php';
+require_once SADDLE_DIR . 'includes/render/class-saddle-render.php';
+require_once SADDLE_DIR . 'includes/render/class-saddle-render-gutenberg-accessor.php';
+require_once SADDLE_DIR . 'includes/preview/class-saddle-preview.php';
+require_once SADDLE_DIR . 'includes/verify/class-saddle-verify.php';
+require_once SADDLE_DIR . 'includes/class-saddle-capabilities.php';
+require_once SADDLE_DIR . 'includes/class-saddle-approval.php';
+require_once SADDLE_DIR . 'includes/class-saddle-context.php';
+require_once SADDLE_DIR . 'includes/class-saddle-context-bundle.php';
+require_once SADDLE_DIR . 'includes/class-saddle-playbook.php';
+require_once SADDLE_DIR . 'includes/class-saddle-skills.php';
+require_once SADDLE_DIR . 'includes/class-saddle-memory.php';
+require_once SADDLE_DIR . 'includes/class-saddle-log.php';
+require_once SADDLE_DIR . 'includes/class-saddle-unsplash.php';
+require_once SADDLE_DIR . 'includes/class-saddle-connection.php';
+require_once SADDLE_DIR . 'includes/class-saddle-http.php';
+require_once SADDLE_DIR . 'includes/class-saddle-accessors.php';
+require_once SADDLE_DIR . 'includes/class-saddle-integration-engine.php';
+require_once SADDLE_DIR . 'includes/class-saddle-integrations.php';
+require_once SADDLE_DIR . 'includes/class-saddle-mcp.php';
+require_once SADDLE_DIR . 'includes/class-saddle-mcp-diagnostics.php';
+
+// Adapter-only, and absent from the WordPress.org build along with the library
+// itself — file_exists() is what makes that build .org-safe, exactly as it is
+// for class-saddle-updater.php. Both degrade to no-ops.
+foreach ( array( 'class-saddle-bundled-adapter.php', 'class-saddle-mcp-compat.php' ) as $saddle_adapter_file ) {
+	if ( file_exists( SADDLE_DIR . 'includes/' . $saddle_adapter_file ) ) {
+		require_once SADDLE_DIR . 'includes/' . $saddle_adapter_file;
+	}
+}
+unset( $saddle_adapter_file );
+require_once SADDLE_DIR . 'includes/oauth/class-saddle-oauth.php';
+require_once SADDLE_DIR . 'includes/oauth/class-saddle-oauth-store.php';
+require_once SADDLE_DIR . 'includes/oauth/class-saddle-oauth-discovery.php';
+require_once SADDLE_DIR . 'includes/oauth/class-saddle-oauth-clients.php';
+require_once SADDLE_DIR . 'includes/oauth/class-saddle-oauth-endpoints.php';
+require_once SADDLE_DIR . 'includes/oauth/class-saddle-oauth-consent.php';
+require_once SADDLE_DIR . 'includes/oauth/class-saddle-oauth-bearer.php';
+require_once SADDLE_DIR . 'includes/admin/class-saddle-rest.php';
+require_once SADDLE_DIR . 'includes/admin/class-saddle-settings.php';
+
+/*
+ * Self-hosted updates — PRESENT ONLY IN THE SELF-HOSTED BUILD.
+ *
+ * The WordPress.org build ships without `class-saddle-updater.php` (the zip
+ * task drops it), because a plugin in the directory must not fetch its own
+ * updates from a third-party host. The file's absence is the switch: there is
+ * no constant to set and no option to forget, and an install that later
+ * updates to a .org zip simply loses the file and falls back to WordPress's
+ * native updates.
+ */
+if ( file_exists( SADDLE_DIR . 'includes/class-saddle-updater.php' ) ) {
+	require_once SADDLE_DIR . 'includes/class-saddle-updater.php';
+}
+
+/**
+ * Bootstrap container. Wires WordPress hooks to the plugin's components.
+ */
+final class Saddle {
+
+	/**
+	 * Boot the plugin.
+	 */
+	public static function init() {
+		// Recover a stripped Basic Authorization header for REST/API requests so
+		// core's Application Password auth still works on hosts that mangle it.
+		// Must run before REST authentication; priority 1 on plugins_loaded.
+		add_action( 'plugins_loaded', array( 'Saddle_Connection', 'recover_auth_header' ), 1 );
+
+		// Credential scoping: a Saddle-issued Application Password only opens
+		// Saddle's own endpoint — never wp/v2, wp-abilities/v1, or XML-RPC.
+		add_filter( 'rest_request_before_callbacks', array( 'Saddle_Connection', 'scope_credentials' ), 10, 3 );
+		add_action( 'wp_authenticate_application_password_errors', array( 'Saddle_Connection', 'block_xmlrpc_credentials' ), 10, 3 );
+
+		// Make a bare 401 legible: a revoked/rejected key (reconnect) reads
+		// differently from a stripped Authorization header (host config). Late
+		// priority so core has already produced its auth result to relabel.
+		add_filter( 'rest_authentication_errors', array( 'Saddle_Connection', 'explain_auth_error' ), 20 );
+
+		// Self-hosted updates, when this is the self-hosted build. Scoped to
+		// admin + cron: the update transient is only ever built there, and
+		// cron is NOT optional — `wp_update_plugins` runs as a scheduled event,
+		// so an is_admin()-only guard would silently kill background updates.
+		if ( class_exists( 'Saddle_Updater' ) && ( is_admin() || wp_doing_cron() ) ) {
+			Saddle_Updater::init();
+		}
+
+		// Always-on infrastructure (independent of the Abilities API).
+		// The preview serving path stays up even when minting isn't — an
+		// outstanding token must keep working for its full (short) life.
+		Saddle_Preview::register();
+		add_action( 'init', array( 'Saddle_Approval', 'register_cpt' ) );
+		add_action( 'init', array( 'Saddle_Log', 'register_cpt' ) );
+		add_action( 'init', array( 'Saddle_OAuth_Store', 'register_cpt' ) );
+		add_action( 'init', array( 'Saddle_Skills', 'register_cpt' ) );
+		add_action( 'init', array( 'Saddle_Memory', 'register_cpt' ) );
+
+		// Skills index + core memory ride the same context every session
+		// receives (the initialize handshake + get-instructions), via the
+		// shared filter.
+		add_filter( 'saddle_context_sections', array( 'Saddle_Skills', 'context_section' ) );
+
+		// The build-a-page playbook, bundled with free on a block theme. It is
+		// a skill rather than context prose so the how-to stays behind one
+		// call instead of riding every session's token budget.
+		add_filter( 'saddle_builtin_skills', array( 'Saddle_Playbook', 'register' ) );
+
+		// The context bundle caches the site's working memory. Anything that
+		// changes which blocks, patterns or templates exist must drop it; the
+		// content signature catches the rest on the next read.
+		add_action( 'activated_plugin', array( 'Saddle_Context_Bundle', 'flush' ) );
+		add_action( 'deactivated_plugin', array( 'Saddle_Context_Bundle', 'flush' ) );
+		add_action( 'switch_theme', array( 'Saddle_Context_Bundle', 'flush' ) );
+		add_action( 'saddle_flush_cache', array( 'Saddle_Context_Bundle', 'flush' ) );
+		add_filter( 'saddle_context_sections', array( 'Saddle_Memory', 'context_section' ) );
+		add_action( 'rest_api_init', array( 'Saddle_REST_Admin', 'register_routes' ) );
+		add_action( 'rest_api_init', array( 'Saddle_Connection', 'register_routes' ) );
+		add_action( 'rest_api_init', array( 'Saddle_MCP_Diagnostics', 'register_routes' ) );
+		add_action( 'init', array( 'Saddle_Unsplash', 'register_taxonomy' ) );
+		Saddle_Unsplash::register_admin_hooks();
+		add_action( 'admin_menu', array( 'Saddle_Settings', 'register_menu' ) );
+		add_action( 'admin_enqueue_scripts', array( 'Saddle_Settings', 'enqueue_assets' ) );
+		add_action( Saddle_Approval::GC_HOOK, array( 'Saddle_Approval', 'gc' ) );
+		add_action( Saddle_Approval::GC_HOOK, array( 'Saddle_Log', 'gc' ) );
+		add_action( Saddle_Approval::GC_HOOK, array( 'Saddle_Memory', 'gc' ) );
+		add_action( Saddle_Approval::GC_HOOK, array( 'Saddle_OAuth_Store', 'gc' ) );
+
+		// OAuth 2.1 authorization server. Off by default; Saddle_OAuth::register()
+		// wires only the bearer resolver and the 401 challenge until the owner
+		// turns it on, so a site that never connects ChatGPT never exposes an
+		// OAuth surface. See includes/oauth/class-saddle-oauth.php for why this
+		// exists alongside Application Passwords rather than replacing them.
+		Saddle_OAuth::register();
+
+		// The MCP surface and abilities require core's Abilities API (WP 6.9+).
+		if ( self::abilities_api_available() ) {
+			require_once SADDLE_DIR . 'includes/abilities/core-content.php';
+			require_once SADDLE_DIR . 'includes/abilities/blocks.php';
+			require_once SADDLE_DIR . 'includes/abilities/site-editor.php';
+			require_once SADDLE_DIR . 'includes/abilities/site.php';
+			require_once SADDLE_DIR . 'includes/abilities/users.php';
+			require_once SADDLE_DIR . 'includes/abilities/context.php';
+			require_once SADDLE_DIR . 'includes/abilities/lint.php';
+			require_once SADDLE_DIR . 'includes/abilities/render.php';
+			require_once SADDLE_DIR . 'includes/abilities/verify.php';
+			require_once SADDLE_DIR . 'includes/abilities/memory.php';
+			require_once SADDLE_DIR . 'includes/abilities/unsplash.php';
+			add_action( 'wp_abilities_api_categories_init', 'saddle_register_ability_category' );
+			add_action( 'wp_abilities_api_init', 'saddle_register_abilities' );
+			add_action( 'wp_abilities_api_init', 'saddle_register_block_abilities' );
+			add_action( 'wp_abilities_api_init', 'saddle_register_site_editor_abilities' );
+			add_action( 'wp_abilities_api_init', 'saddle_register_site_abilities' );
+			add_action( 'wp_abilities_api_init', 'saddle_register_user_abilities' );
+			add_action( 'wp_abilities_api_init', 'saddle_register_context_abilities' );
+			add_action( 'wp_abilities_api_init', 'saddle_register_lint_abilities' );
+			add_action( 'wp_abilities_api_init', 'saddle_register_render_abilities' );
+			add_action( 'wp_abilities_api_init', 'saddle_register_verify_abilities' );
+			add_action( 'wp_abilities_api_init', 'saddle_register_memory_abilities' );
+			add_action( 'wp_abilities_api_init', 'saddle_register_unsplash_abilities' );
+			// First-party integration wrappers run late (30) so the partner
+			// plugins' own abilities exist to discover.
+			add_action( 'wp_abilities_api_init', array( 'Saddle_Integrations', 'register_wrappers' ), 30 );
+			add_filter( 'saddle_context_sections', array( 'Saddle_Integrations', 'context_section' ) );
+
+			// Wire the MCP transport after all plugins have loaded. This MUST be
+			// deferred (see setup_mcp_transport) so the bundled adapter can't
+			// collide with a standalone mcp-adapter plugin.
+			add_action( 'plugins_loaded', array( __CLASS__, 'setup_mcp_transport' ) );
+		} else {
+			// Priority 0: prints before the notice quarantine opens on
+			// Saddle's own screen (Saddle_Settings::setup_notice_quarantine).
+			add_action( 'admin_notices', array( __CLASS__, 'abilities_api_notice' ), 0 );
+		}
+	}
+
+	/**
+	 * Wire the MCP transport, deferred to `plugins_loaded`.
+	 *
+	 * The bundled WP\MCP library must NOT load during Saddle's own plugin-include
+	 * phase. If a standalone mcp-adapter plugin is also active, whichever loads
+	 * the library first would make the other's un-guarded `require_once
+	 * Autoloader.php` fatal on class redeclaration. By waiting until
+	 * plugins_loaded — after every plugin main file is included — a standalone
+	 * copy (if any) has already defined WP\MCP and we defer to it. Only when no
+	 * copy exists do we load Saddle's bundle.
+	 *
+	 * The official adapter serves the MCP endpoint; if it can't load at all,
+	 * Saddle's built-in transport takes over. Both serve /saddle/v1/mcp, and the
+	 * tier + approval gate live in the abilities regardless of transport.
+	 */
+	public static function setup_mcp_transport() {
+		// Saddle declares exactly one MCP endpoint: /saddle/v1/mcp. The adapter
+		// would otherwise stand up a second of its own at
+		// /wp-json/mcp/mcp-adapter-default-server, serving discover-abilities,
+		// get-ability-info and execute-ability — and Saddle's abilities are all
+		// `mcp.public`, so execute-ability can reach them.
+		//
+		// Not a tier bypass: every Saddle ability gates itself, so the access
+		// levels and the approval gate hold whichever transport calls. But that
+		// server is registered with no transport permission callback, so it
+		// falls back to a bare current_user_can('read') and gets none of what
+		// Saddle's own endpoint has — the legible 401s, the OAuth challenge, or
+		// the traffic trace. It is a public surface we never declared,
+		// documented, or intended to ship (issue #86).
+		//
+		// Registered here, on plugins_loaded, because the adapter creates that
+		// server inside its own init — before it fires `mcp_adapter_init` — so
+		// anything later is too late. Third-party hook: the name is the
+		// adapter's, and this applies to a standalone copy of that plugin as
+		// much as to the bundled one, which is why it sits outside the
+		// class_exists() below.
+		add_filter( 'mcp_adapter_create_default_server', '__return_false' );
+
+		// Absent from the WordPress.org build, together with the library it
+		// loads. Guarded at the point of use, per the house rule — a guard that
+		// is always true hides the mistake it was meant to catch.
+		if ( class_exists( 'Saddle_Bundled_Adapter' ) ) {
+			Saddle_Bundled_Adapter::load();
+		}
+
+		// The traffic recorder is transport-agnostic and belongs on both paths:
+		// the build most likely to need it is the one without the adapter.
+		Saddle_MCP_Diagnostics::register();
+
+		// Spec conformance Saddle owns on BOTH transports: a JSON-RPC
+		// notification on our route must be answered 202 with no body, and on
+		// the adapter path that answer would otherwise be the MCP Adapter
+		// plugin's, at whatever version the site happens to have (#155).
+		add_action( 'rest_api_init', array( 'Saddle_MCP', 'register_spec_guards' ) );
+
+		if ( self::adapter_available() ) {
+			// Third-party hook, owned by the MCP Adapter plugin — its name is
+			// theirs, and this is the documented way to register a server with
+			// it. Reached only when that plugin is present.
+			add_action( 'mcp_adapter_init', array( 'Saddle_MCP', 'register_adapter_server' ) );
+
+			// Shims the adapter's session and protocol-header strictness.
+			//
+			// The guard stays — it is the house rule — but it no longer fails
+			// quietly. This exact class_exists() returned false in every build
+			// for a month because the zip excluded the file, and the only
+			// symptom reachable from outside was ChatGPT reporting that the
+			// site has no callable actions (#111). A guard whose false branch
+			// is invisible is how that lasted, so the false branch now says so
+			// where the owner and a support conversation can both see it.
+			if ( class_exists( 'Saddle_MCP_Compat' ) ) {
+				Saddle_MCP_Compat::register();
+			} else {
+				// Noted, not recorded: the health record is rewritten wholesale
+				// on mcp_adapter_init, a few hooks later, so anything written
+				// here would be erased on precisely the sites where the adapter
+				// is present — the only sites where this matters.
+				Saddle_MCP_Diagnostics::note_compat_missing();
+			}
+		} else {
+			add_action( 'rest_api_init', array( 'Saddle_MCP', 'register_routes' ) );
+		}
+	}
+
+	/**
+	 * Whether the official WordPress MCP Adapter library is available.
+	 *
+	 * @return bool
+	 */
+	public static function adapter_available() {
+		return class_exists( '\\WP\\MCP\\Core\\McpAdapter' );
+	}
+
+
+	/**
+	 * Whether core's Abilities API is present.
+	 *
+	 * @return bool
+	 */
+	public static function abilities_api_available() {
+		return function_exists( 'wp_register_ability' ) && function_exists( 'wp_register_ability_category' );
+	}
+
+	/**
+	 * Admin notice shown when the Abilities API is missing.
+	 */
+	public static function abilities_api_notice() {
+		if ( ! current_user_can( 'activate_plugins' ) ) {
+			return;
+		}
+		echo '<div class="notice notice-error"><p>';
+		printf(
+			/* translators: %s: minimum WordPress version. */
+			esc_html__( 'Saddle requires WordPress %s or later (the core Abilities API). The MCP server is disabled until you upgrade.', 'saddle' ),
+			esc_html( SADDLE_MIN_WP )
+		);
+		echo '</p></div>';
+	}
+
+	/**
+	 * Activation: set the default (read) tier without overwriting an existing
+	 * choice, register the CPT so its rewrite/state is known, and schedule GC.
+	 */
+	public static function activate() {
+		// Default-safe: new installs start at the read tier. Never override an
+		// existing value here — that would silently downgrade a configured site.
+		if ( false === get_option( Saddle_Capabilities::OPTION, false ) ) {
+			add_option( Saddle_Capabilities::OPTION, Saddle_Capabilities::DEFAULT_TIER );
+		}
+
+		Saddle_Approval::register_cpt();
+
+		if ( ! wp_next_scheduled( Saddle_Approval::GC_HOOK ) ) {
+			wp_schedule_event( time() + HOUR_IN_SECONDS, 'hourly', Saddle_Approval::GC_HOOK );
+		}
+	}
+
+	/**
+	 * Deactivation: clear the scheduled token garbage-collection event.
+	 */
+	public static function deactivate() {
+		$timestamp = wp_next_scheduled( Saddle_Approval::GC_HOOK );
+		if ( $timestamp ) {
+			wp_unschedule_event( $timestamp, Saddle_Approval::GC_HOOK );
+		}
+	}
+}
+
+register_activation_hook( __FILE__, array( 'Saddle', 'activate' ) );
+register_deactivation_hook( __FILE__, array( 'Saddle', 'deactivate' ) );
+
+Saddle::init();
