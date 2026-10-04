@@ -1,9 +1,10 @@
 /**
  * Per-app setup guide, as a drawer — the three things that make a connection
- * work: where to paste, what to paste, and how to say hello. Opens in two
+ * work: where to paste, what to paste, and how to say hello. Opens in three
  * modes: with a fresh key (right after a rotation — real ready-to-paste
- * setup, shown once) or without one (reference mode with a placeholder,
- * since Saddle never stores a key it could re-show).
+ * setup, shown once), without one (reference mode with a placeholder, since
+ * Saddle never stores a key it could re-show), or for the address path,
+ * where there is no key at all and the setup is always the real thing.
  */
 import {
 	Drawer,
@@ -20,8 +21,10 @@ import {
 	APPS,
 	buildConfig,
 	buildGuideConfig,
+	installLinks,
 	MCP_URL,
 	HELLO_PROMPT,
+	howFor,
 } from '../connect-apps';
 
 export default function SetupGuideDrawer( {
@@ -30,13 +33,24 @@ export default function SetupGuideDrawer( {
 	app, // key from APPS ('claude-code', …); unknown keys fall back to 'other'
 	label, // the connection's display name
 	password, // fresh raw key (rotation) — omit for placeholder mode
+	mode = 'key', // 'key' or 'address'
 } ) {
 	const { copied, copy } = useCopy();
 	const meta = APPS.find( ( a ) => a.key === app ) || APPS[ APPS.length - 1 ];
-	const live = !! password;
-	const config = live
-		? buildConfig( meta.key, password )
-		: buildGuideConfig( meta.key );
+	const byAddress = 'address' === mode;
+	const live = byAddress || !! password;
+	let config;
+	if ( byAddress ) {
+		config = buildGuideConfig( meta.key, 'address' );
+	} else if ( password ) {
+		config = buildConfig( meta.key, password, 'key' );
+	} else {
+		config = buildGuideConfig( meta.key, 'key' );
+	}
+	// Only a real setup gets install links; placeholder mode has no key.
+	const links = live
+		? installLinks( meta.key, password, byAddress ? 'address' : 'key' )
+		: [];
 
 	return (
 		<Drawer
@@ -55,18 +69,28 @@ export default function SetupGuideDrawer( {
 					<span>{ meta.label }</span>
 				</div>
 
-				{ live ? (
+				{ byAddress && (
+					<CalloutCard
+						title={ __( 'Connects by address', 'saddle' ) }
+						description={ __(
+							'This connection has no key. The app registers itself and you approve it on screen. Disconnect it here to end its access.',
+							'saddle'
+						) }
+					/>
+				) }
+				{ ! byAddress && password && (
 					<Notice tone="warning">
 						{ __(
-							'This fresh key appears only this once — paste it into the app before closing. Saddle keeps just its last four characters.',
+							'This key is shown once, so paste it into the app before closing. Saddle keeps only its last four characters.',
 							'saddle'
 						) }
 					</Notice>
-				) : (
+				) }
+				{ ! byAddress && ! password && (
 					<CalloutCard
 						title={ __( 'Keys are shown only once', 'saddle' ) }
 						description={ __(
-							'This guide uses a placeholder where the key goes. To get a real, ready-to-paste setup, use “Rotate key” on the connection — the old key stops working and a fresh one appears here.',
+							'This guide shows a placeholder for the key. “Rotate key” on the connection replaces the old key and shows a ready-to-paste setup here.',
 							'saddle'
 						) }
 					/>
@@ -74,7 +98,7 @@ export default function SetupGuideDrawer( {
 
 				<section className="saddle-setup-guide__step">
 					<h3>{ __( '1. Where it goes', 'saddle' ) }</h3>
-					<p>{ meta.how }</p>
+					<p>{ howFor( meta, mode ) }</p>
 				</section>
 
 				<section className="saddle-setup-guide__step">
@@ -86,7 +110,7 @@ export default function SetupGuideDrawer( {
 							live
 								? __( 'Ready to paste', 'saddle' )
 								: __(
-										'Template — replace the placeholder with your key',
+										'Template: replace the placeholder with your key',
 										'saddle'
 								  )
 						}
@@ -98,10 +122,19 @@ export default function SetupGuideDrawer( {
 							onClick={ () => copy( config ) }
 						>
 							{ copied
-								? __( 'Copied ✓', 'saddle' )
+								? __( 'Copied', 'saddle' )
 								: __( 'Copy setup', 'saddle' ) }
 						</Button>
 					) }
+					{ links.map( ( link ) => (
+						<Button
+							key={ link.key }
+							variant="secondary"
+							href={ link.href }
+						>
+							{ link.label }
+						</Button>
+					) ) }
 					<Snippet
 						label={ __( 'Endpoint', 'saddle' ) }
 						value={ MCP_URL }

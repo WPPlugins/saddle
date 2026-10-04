@@ -8,22 +8,30 @@
 defined( 'ABSPATH' ) || exit;
 
 /**
- * Registers the top-level "Saddle" admin page (admin.php?page=saddle) and
- * enqueues the built React assets onto it.
+ * Registers the Saddle menu and its pages, and enqueues the built React assets
+ * onto them.
+ *
+ * Saddle is one top-level menu. Every page is a submenu under it: Home, the
+ * installed modules, AI apps, Services, Context and Settings (see
+ * Saddle_Modules). The submenu picks the page. Every page has a header whose
+ * breadcrumb reads "Saddle / Page". A module's page adds a left sidebar of
+ * its sections (`&tab=`) and, in a section with pages, an icon tab row
+ * (`&sub=`); a drill-in (`&view=`) opens one item (planning/MODULE-LAYOUT.md).
  */
 class Saddle_Settings {
 
 	/**
-	 * Admin page slug. The connect flow redirects to admin.php?page=saddle, so
-	 * this must be a top-level menu page.
+	 * Home's slug, and the menu's. The connect flow and every old link point at
+	 * admin.php?page=saddle, so it stays the top-level page.
 	 */
 	const PAGE_SLUG = 'saddle';
 
 	/**
-	 * Register the admin menu page.
+	 * Register the menu and one submenu page per area. Hooked at priority 9 so
+	 * the menu exists before a sibling plugin adds to it at the default 10.
 	 */
 	public static function register_menu() {
-		$hook = add_menu_page(
+		add_menu_page(
 			__( 'Saddle', 'saddle' ),
 			__( 'Saddle', 'saddle' ),
 			'manage_options',
@@ -34,10 +42,154 @@ class Saddle_Settings {
 			'58.20'
 		);
 
-		// Remember the hook suffix so enqueue only fires on our page.
-		self::$hook_suffix = $hook;
+		self::$hooks = array();
+		foreach ( Saddle_Modules::areas() as $key => $area ) {
+			if ( ! $area['nav'] ) {
+				continue;
+			}
+
+			// The first submenu shares the menu's slug, which is what renames
+			// WordPress's automatic "Saddle" item to "Home". WordPress prints a
+			// submenu title as HTML (wp-admin/menu-header.php), so the label is
+			// escaped here, after the icon. The page title stays plain text.
+			$hook = add_submenu_page(
+				self::PAGE_SLUG,
+				/* translators: %s: page name, such as Dashboard or AI apps. */
+				sprintf( __( '%s ‹ Saddle', 'saddle' ), $area['title'] ),
+				Saddle_Nav_Icons::menu_slot( $area['icon'] ) . esc_html( $area['title'] ),
+				$area['capability'],
+				$area['slug'],
+				array( __CLASS__, 'render_page' )
+			);
+
+			if ( $hook ) {
+				self::$hooks[ $hook ] = $key;
+			}
+		}
 
 		add_action( 'in_admin_header', array( __CLASS__, 'setup_notice_quarantine' ) );
+		add_action( 'admin_head', array( __CLASS__, 'menu_styles' ) );
+	}
+
+	/**
+	 * The menu's icons and hairline, on every admin screen where the Saddle
+	 * menu shows. Printed only for users who can see the menu.
+	 */
+	public static function menu_styles() {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			return;
+		}
+
+		echo '<style id="saddle-menu-css">' . Saddle_Nav_Icons::menu_css() . "</style>\n"; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- A fixed stylesheet; no input reaches it.
+	}
+
+	/**
+	 * Keep AI apps, Services, Context and Settings last in the Saddle menu.
+	 *
+	 * A sibling that adds its own submenu (Saddle Rank does, at priority 20)
+	 * lands after whatever is already there. The modules belong between Dashboard
+	 * and Core's configuration pages, so those move to the end once every
+	 * plugin has had its turn.
+	 *
+	 * When a product sits under Home, the first of Core's pages after it
+	 * carries `saddle-menu-group`, which draws a hairline between the two
+	 * groups (see menu_styles()).
+	 */
+	public static function order_submenu() {
+		global $submenu;
+
+		if ( empty( $submenu[ self::PAGE_SLUG ] ) || ! is_array( $submenu[ self::PAGE_SLUG ] ) ) {
+			return;
+		}
+
+		$areas = Saddle_Modules::areas();
+		$last  = array( $areas['connections']['slug'], $areas['services']['slug'], $areas['context']['slug'], $areas['settings']['slug'] );
+		$head  = array();
+		$tail  = array();
+
+		foreach ( $submenu[ self::PAGE_SLUG ] as $item ) {
+			$position = isset( $item[2] ) ? array_search( $item[2], $last, true ) : false;
+			if ( false === $position ) {
+				$head[] = $item;
+			} else {
+				$tail[ $position ] = $item;
+			}
+		}
+
+		ksort( $tail );
+		$items = array_merge( $head, array_values( $tail ) );
+
+		$first = count( $head );
+		if ( $first > 1 && isset( $items[ $first ] ) ) {
+			$classes = isset( $items[ $first ][4] ) ? trim( (string) $items[ $first ][4] ) : '';
+			if ( ! in_array( 'saddle-menu-group', explode( ' ', $classes ), true ) ) {
+				$items[ $first ][4] = trim( $classes . ' saddle-menu-group' );
+			}
+		}
+
+		$submenu[ self::PAGE_SLUG ] = $items; // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Reordering our own menu's items, after every plugin has added to it.
+	}
+
+	/**
+	 * Permissions was a tab of Connections until #285 and is gone: access is
+	 * chosen per app on AI apps. An old link to it
+	 * (`page=saddle-connections&tab=permissions`) goes to AI apps, once,
+	 * before anything is drawn.
+	 */
+	public static function redirect_legacy() {
+		// phpcs:disable WordPress.Security.NonceVerification.Recommended -- Reading which page was asked for; nothing is changed.
+		$page = isset( $_GET['page'] ) ? sanitize_key( wp_unslash( (string) $_GET['page'] ) ) : '';
+		$tab  = isset( $_GET['tab'] ) ? sanitize_key( wp_unslash( (string) $_GET['tab'] ) ) : '';
+		$part = isset( $_GET['section'] ) ? sanitize_key( wp_unslash( (string) $_GET['section'] ) ) : '';
+		// phpcs:enable WordPress.Security.NonceVerification.Recommended
+
+		$target = self::legacy_target( $page, $tab, $part );
+		if ( '' !== $target ) {
+			wp_safe_redirect( $target );
+			exit;
+		}
+	}
+
+	/**
+	 * Where an old Saddle admin address now lives, or '' when it is current.
+	 *
+	 * @param string $page `admin.php?page=` value.
+	 * @param string $tab  `&tab=` value.
+	 * @param string $section `&section=` value.
+	 * @return string
+	 */
+	public static function legacy_target( $page, $tab, $section = '' ) {
+		if ( 'saddle-connections' === $page && 'permissions' === $tab ) {
+			return Saddle_Modules::url( 'connections' );
+		}
+
+		// Services was a section of Settings until #291.
+		if ( 'saddle-settings' === $page && 'services' === $section ) {
+			return Saddle_Modules::url( 'services' );
+		}
+
+		return '';
+	}
+
+	/**
+	 * The Plugins screen row: "Get started" until first run is done, then
+	 * "Settings".
+	 *
+	 * @param string[] $links The plugin's row action links.
+	 * @return string[]
+	 */
+	public static function action_links( $links ) {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			return $links;
+		}
+
+		$link = Saddle_Onboarding::is_finished()
+			? '<a href="' . esc_url( Saddle_Modules::url( 'settings' ) ) . '">' . esc_html__( 'Settings', 'saddle' ) . '</a>'
+			: '<a href="' . esc_url( Saddle_Modules::url( 'home' ) ) . '">' . esc_html__( 'Get started', 'saddle' ) . '</a>';
+
+		array_unshift( $links, $link );
+
+		return $links;
 	}
 
 	/**
@@ -67,11 +219,11 @@ class Saddle_Settings {
 	}
 
 	/**
-	 * Stored hook suffix for the admin page.
+	 * Hook suffixes of the Saddle pages, mapped to their area keys.
 	 *
-	 * @var string
+	 * @var array<string,string>
 	 */
-	private static $hook_suffix = '';
+	private static $hooks = array();
 
 	/**
 	 * Output-buffer level when the notice capture opened (0 = not capturing).
@@ -92,7 +244,7 @@ class Saddle_Settings {
 	 */
 	public static function setup_notice_quarantine() {
 		$screen = function_exists( 'get_current_screen' ) ? get_current_screen() : null;
-		if ( ! $screen || $screen->id !== self::$hook_suffix ) {
+		if ( ! $screen || ! isset( self::$hooks[ $screen->id ] ) ) {
 			return;
 		}
 		add_action( 'admin_notices', array( __CLASS__, 'begin_notice_capture' ), 1 );
@@ -135,10 +287,83 @@ class Saddle_Settings {
 	}
 
 	/**
-	 * Render the mount point for the React app.
+	 * The area, tab and page of the current request: which page this is,
+	 * which of its sections, and which page inside the section. An unknown
+	 * tab falls back to the first one, and an empty or unknown page to the
+	 * section's first ('' when the section has no pages).
+	 *
+	 * @return array{0:string,1:string,2:string,3:string} Area, tab, page, and the view inside it ('' for none).
+	 */
+	private static function current_route() {
+		// phpcs:disable WordPress.Security.NonceVerification.Recommended -- Reading which page to draw; nothing is changed.
+		$page = isset( $_GET['page'] ) ? sanitize_key( wp_unslash( (string) $_GET['page'] ) ) : self::PAGE_SLUG;
+		$tab  = isset( $_GET['tab'] ) ? sanitize_key( wp_unslash( (string) $_GET['tab'] ) ) : '';
+		$sub  = isset( $_GET['sub'] ) ? sanitize_key( wp_unslash( (string) $_GET['sub'] ) ) : '';
+		$view = isset( $_GET['view'] ) ? sanitize_key( wp_unslash( (string) $_GET['view'] ) ) : '';
+		// phpcs:enable WordPress.Security.NonceVerification.Recommended
+
+		$area = Saddle_Modules::area_for_page( $page );
+		if ( '' === $area ) {
+			$area = 'home';
+		}
+
+		$tab = Saddle_Modules::resolve_tab( $area, $tab );
+
+		return array( $area, $tab, Saddle_Modules::resolve_sub( $area, $tab, $sub ), $view );
+	}
+
+	/**
+	 * Render the mount point for the React app, naming the page, tab and
+	 * page inside the tab.
 	 */
 	public static function render_page() {
-		echo '<div class="wrap"><div id="saddle-root"></div></div>';
+		list( $area, $tab, $sub, $view ) = self::current_route();
+
+		printf(
+			'<div class="wrap"><div id="saddle-root" data-area="%s" data-tab="%s" data-sub="%s" data-view="%s"></div></div>',
+			esc_attr( $area ),
+			esc_attr( $tab ),
+			esc_attr( $sub ),
+			esc_attr( $view )
+		);
+	}
+
+	/**
+	 * The pages, as the admin app needs them: labels, icons, URLs, tabs and
+	 * each tab's pages (`subtabs`, `[]` when it has none).
+	 *
+	 * @return array[]
+	 */
+	private static function areas_for_app() {
+		$out = array();
+		foreach ( Saddle_Modules::areas() as $key => $area ) {
+			$tabs = array();
+			foreach ( $area['tabs'] as $tab => $label ) {
+				$tabs[] = array(
+					'key'     => $tab,
+					'label'   => $label,
+					'url'     => esc_url_raw( Saddle_Module_Nav::url( $area, $tab ) ),
+					'icon'    => isset( $area['tab_icons'][ $tab ] ) ? $area['tab_icons'][ $tab ] : '',
+					'subtabs' => Saddle_Module_Nav::for_app( $area, $tab ),
+				);
+			}
+
+			$out[] = array(
+				'key'     => $key,
+				'title'   => $area['title'],
+				'icon'    => $area['icon'],
+				'url'     => esc_url_raw( Saddle_Module_Nav::url( $area ) ),
+				'nav'     => (bool) $area['nav'],
+				'module'  => (bool) $area['module'],
+				'product' => isset( $area['product'] ) ? $area['product'] : '',
+				'version' => isset( $area['version'] ) ? $area['version'] : '',
+				'summary' => isset( $area['summary'] ) ? $area['summary'] : '',
+				'content' => isset( $area['content'] ) ? $area['content'] : '',
+				'tabs'    => $tabs,
+			);
+		}
+
+		return $out;
 	}
 
 	/**
@@ -147,9 +372,14 @@ class Saddle_Settings {
 	 * @param string $hook_suffix Current admin page hook.
 	 */
 	public static function enqueue_assets( $hook_suffix ) {
-		if ( $hook_suffix !== self::$hook_suffix ) {
+		if ( ! isset( self::$hooks[ $hook_suffix ] ) ) {
 			return;
 		}
+
+		list( $area, $tab, $sub, $view ) = self::current_route();
+
+		$areas = Saddle_Modules::areas();
+		$setup = ! empty( $areas[ $area ]['module'] ) ? Saddle_Modules::setup( $area ) : null;
 
 		$build_dir = SADDLE_DIR . 'admin/build/';
 		$build_url = SADDLE_URL . 'admin/build/';
@@ -198,13 +428,16 @@ class Saddle_Settings {
 		// "style-index.css" holds the compiled style.scss (Saddle's own rules,
 		// which alias the design-system --pp-* tokens). Load the design system
 		// first, then Saddle on top so its higher-specificity rules win.
+		// $asset['version'] hashes index.js only, so a CSS-only change kept the
+		// old ?ver= and browsers served the cached stylesheet (#307); each
+		// stylesheet carries its own file time as well.
 		$ds_dep = array();
 		if ( file_exists( $build_dir . 'index.css' ) ) {
 			wp_enqueue_style(
 				'saddle-admin-ds',
 				$build_url . 'index.css',
 				array(),
-				$asset['version']
+				$asset['version'] . '.' . filemtime( $build_dir . 'index.css' )
 			);
 			$ds_dep = array( 'saddle-admin-ds' );
 		}
@@ -213,7 +446,7 @@ class Saddle_Settings {
 				'saddle-admin',
 				$build_url . 'style-index.css',
 				$ds_dep,
-				$asset['version']
+				$asset['version'] . '.' . filemtime( $build_dir . 'style-index.css' )
 			);
 		}
 
@@ -223,10 +456,12 @@ class Saddle_Settings {
 
 		// The design system (light-only) reads its --pp-* tokens from a .pp-scope
 		// ancestor, so the page body carries it (portaled overlays inherit too).
+		// `saddle-admin-page` marks every Saddle page alike, whatever WordPress
+		// names its screen (toplevel_page_saddle, saddle_page_saddle-settings…).
 		add_filter(
 			'admin_body_class',
 			static function ( $classes ) {
-				return $classes . ' pp-scope';
+				return $classes . ' pp-scope saddle-admin-page';
 			}
 		);
 
@@ -262,7 +497,7 @@ class Saddle_Settings {
 					// Offered when the dashboard's own REST calls come back 401 —
 					// one cause is simply an expired session, and signing in again
 					// is the whole fix. Returns to this screen afterwards.
-					'loginUrl'     => esc_url_raw( wp_login_url( admin_url( 'admin.php?page=' . self::PAGE_SLUG ) ) ),
+					'loginUrl'     => esc_url_raw( wp_login_url( Saddle_Modules::url( $area, $tab, $sub ) ) ),
 					// Header chrome: plugin version + outbound links. Both point at
 					// the plugin's WordPress.org listing rather than a vendor site:
 					// that is where a free .org-hosted plugin's docs and reviews
@@ -274,10 +509,31 @@ class Saddle_Settings {
 					// The admin app's extension-contract version — addon bundles
 					// gate on it before registering (admin/src/extensions.js).
 					'shellVersion' => SADDLE_SHELL_VERSION,
+					// Which page this is, and every page the menu has. The
+					// frame draws its header and tabs from these, so the menu
+					// and the page can never disagree.
+					'area'         => $area,
+					'tab'          => $tab,
+					'sub'          => $sub,
+					'view'         => $view,
+					// A module's setup tasks, cleaned; Core draws the
+					// unfinished ones above the module's first tab.
+					'setup'        => $setup ? $setup : array(),
+					'areas'        => self::areas_for_app(),
+					// The notices for this page and tab, most severe first.
+					'notices'      => Saddle_Notices::for_screen( 'saddle', $area . '/' . $tab ),
 				)
 			) . ';',
 			'before'
 		);
+
+		// A module's own bundle, which registers its screens (shell v2). It
+		// loads after Saddle's, so its filters are in place before the app
+		// mounts.
+		$areas = Saddle_Modules::areas();
+		if ( ! empty( $areas[ $area ]['script'] ) && wp_script_is( $areas[ $area ]['script'], 'registered' ) ) {
+			wp_enqueue_script( $areas[ $area ]['script'] );
+		}
 
 		/**
 		 * Fires after Saddle's admin bundle is enqueued on its page.

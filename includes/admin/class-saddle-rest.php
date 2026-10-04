@@ -25,7 +25,7 @@ class Saddle_REST_Admin {
 	/**
 	 * Application Password name prefix Saddle issues and filters on.
 	 */
-	const CLIENT_PREFIX = 'Saddle: ';
+	const CLIENT_PREFIX = Saddle_Connections::KEY_PREFIX;
 
 	/**
 	 * Register routes.
@@ -62,12 +62,11 @@ class Saddle_REST_Admin {
 						'type'     => 'boolean',
 						'required' => false,
 					),
-					'theme'       => array(
-						'type'     => 'string',
-						'required' => false,
-						'enum'     => array( 'system', 'light', 'dark' ),
-					),
 					'drafts_only' => array(
+						'type'     => 'boolean',
+						'required' => false,
+					),
+					'rehearsal'   => array(
 						'type'     => 'boolean',
 						'required' => false,
 					),
@@ -76,6 +75,16 @@ class Saddle_REST_Admin {
 		);
 		register_rest_route( self::REST_NAMESPACE, '/preferences', $settings_route );
 		register_rest_route( self::REST_NAMESPACE, '/settings', $settings_route );
+
+		register_rest_route(
+			self::REST_NAMESPACE,
+			'/first-look',
+			array(
+				'methods'             => 'GET',
+				'callback'            => array( __CLASS__, 'get_first_look' ),
+				'permission_callback' => array( __CLASS__, 'can_manage' ),
+			)
+		);
 
 		register_rest_route(
 			self::REST_NAMESPACE,
@@ -339,6 +348,48 @@ class Saddle_REST_Admin {
 				'methods'             => 'GET',
 				'callback'            => array( __CLASS__, 'get_audit_log' ),
 				'permission_callback' => array( __CLASS__, 'can_manage' ),
+				'args'                => array(
+					// Home's "This week" counts entries from this Unix time (UTC) on.
+					'since' => array(
+						'type'              => 'integer',
+						'minimum'           => 0,
+						'sanitize_callback' => 'absint',
+					),
+					// Home's "Changes" counts only what apps did.
+					'by'    => array(
+						'type' => 'string',
+						'enum' => array( 'app' ),
+					),
+				),
+			)
+		);
+
+		// The owner's Undo on Home's Activity feed. The owner acts in wp-admin
+		// with their cookie and the REST nonce, so this is an admin route, not
+		// the agent's saddle/undo-changes. A call without a token previews and
+		// changes nothing; the token it returns confirms that preview once.
+		register_rest_route(
+			self::REST_NAMESPACE,
+			'/undo',
+			array(
+				'methods'             => 'POST',
+				'callback'            => array( __CLASS__, 'owner_undo' ),
+				'permission_callback' => array( __CLASS__, 'can_manage' ),
+				'args'                => array(
+					'entries'       => array(
+						'type'     => 'array',
+						'required' => true,
+						'minItems' => 1,
+						'maxItems' => Saddle_Undo::MAX_ENTRIES,
+						'items'    => array(
+							'type'    => 'integer',
+							'minimum' => 1,
+						),
+					),
+					'confirm_token' => array(
+						'type' => 'string',
+					),
+				),
 			)
 		);
 
@@ -439,26 +490,10 @@ class Saddle_REST_Admin {
 	 */
 	public static function update_oauth_settings( WP_REST_Request $request ) {
 		if ( null !== $request->get_param( 'enabled' ) ) {
-			$enabled = (bool) $request->get_param( 'enabled' );
-
-			$readiness = Saddle_OAuth::readiness();
-			if ( $enabled && ! $readiness['ready'] ) {
-				return new WP_Error(
-					'saddle_oauth_not_ready',
-					$readiness['permalinks']
-						? __( 'Sign-in with OAuth needs your site to be served over HTTPS — an access token sent over plain HTTP can be read in transit.', 'saddle' )
-						: __( 'Sign-in with OAuth needs pretty permalinks. Go to Settings → Permalinks and choose any option other than Plain, then try again.', 'saddle' ),
-					array( 'status' => 409 )
-				);
+			$done = Saddle_Core_Settings::set_oauth_enabled( (bool) $request->get_param( 'enabled' ) );
+			if ( is_wp_error( $done ) ) {
+				return $done;
 			}
-
-			// Turning it off disconnects the apps rather than leaving live tokens
-			// waiting for it to come back on. "Off" should mean off.
-			if ( ! $enabled && Saddle_OAuth::is_enabled() ) {
-				Saddle_OAuth_Store::purge();
-			}
-
-			Saddle_OAuth::set_enabled( $enabled );
 		}
 
 		if ( null !== $request->get_param( 'dcr' ) ) {
@@ -513,7 +548,7 @@ class Saddle_REST_Admin {
 		if ( ! Saddle_OAuth_Store::revoke_grant( $id ) ) {
 			return new WP_Error(
 				'saddle_oauth_unknown_connection',
-				__( 'That connection no longer exists — it may already have been disconnected.', 'saddle' ),
+				__( 'That connection no longer exists. It may already be disconnected.', 'saddle' ),
 				array( 'status' => 404 )
 			);
 		}
@@ -543,31 +578,15 @@ class Saddle_REST_Admin {
 		if ( ! $grant ) {
 			return new WP_Error(
 				'saddle_oauth_unknown_connection',
-				__( 'That connection no longer exists — it may already have been disconnected.', 'saddle' ),
+				__( 'That connection no longer exists. It may already be disconnected.', 'saddle' ),
 				array( 'status' => 404 )
-			);
-		}
-
-		$site_tier = Saddle_Capabilities::get_site_tier();
-		if ( Saddle_Capabilities::rank( $level ) > Saddle_Capabilities::rank( $site_tier ) ) {
-			return new WP_Error(
-				'saddle_oauth_above_site_tier',
-				sprintf(
-					/* translators: %s: the site's current access level. */
-					__( 'This site is set to “%s”, so a connected app cannot be given more than that. Raise the site\'s access level first.', 'saddle' ),
-					$site_tier
-				),
-				array( 'status' => 400 )
 			);
 		}
 
 		$scope = Saddle_OAuth::tier_to_scope( $level );
-		if ( ! Saddle_OAuth_Store::set_grant_scope( $id, $scope ) ) {
-			return new WP_Error(
-				'saddle_oauth_unknown_connection',
-				__( 'That connection no longer exists — it may already have been disconnected.', 'saddle' ),
-				array( 'status' => 404 )
-			);
+		$done  = Saddle_Access::set_role( 'oauth:' . $id, $level );
+		if ( is_wp_error( $done ) ) {
+			return $done;
 		}
 
 		if ( class_exists( 'Saddle_Log' ) ) {
@@ -576,10 +595,10 @@ class Saddle_REST_Admin {
 					'action'  => 'oauth-level-changed',
 					'target'  => (string) $grant['client_id'],
 					'summary' => sprintf(
-						/* translators: 1: connected app name, 2: the access level it now has. */
-						__( 'Changed %1$s to the “%2$s” access level', 'saddle' ),
+						/* translators: 1: app name, 2: its new access, e.g. "Edit content". */
+						__( 'Set %1$s to “%2$s”', 'saddle' ),
 						'' !== (string) $grant['client_name'] ? (string) $grant['client_name'] : (string) $grant['client_id'],
-						$level
+						Saddle_Access::labels()[ $level ]
 					),
 				)
 			);
@@ -605,16 +624,6 @@ class Saddle_REST_Admin {
 	}
 
 	/**
-	 * The current admin's saved dashboard theme preference.
-	 *
-	 * @return string One of: system, light, dark.
-	 */
-	private static function admin_theme() {
-		$theme = (string) get_user_meta( get_current_user_id(), 'saddle_admin_theme', true );
-		return '' !== $theme ? $theme : 'system';
-	}
-
-	/**
 	 * GET /settings.
 	 *
 	 * @return WP_REST_Response
@@ -625,9 +634,8 @@ class Saddle_REST_Admin {
 				'tier'           => Saddle_Capabilities::get_site_tier(),
 				'tiers'          => Saddle_Capabilities::tiers(),
 				'default'        => Saddle_Capabilities::DEFAULT_TIER,
-				'onboarded'      => (bool) get_option( 'saddle_onboarded', false ),
+				'onboarded'      => Saddle_Onboarding::is_finished(),
 				'paused'         => Saddle_Capabilities::is_paused(),
-				'theme'          => self::admin_theme(),
 				'domain_warning' => ! Saddle_Capabilities::domain_matches_recorded(),
 				'domain'         => array(
 					'current'  => Saddle_Capabilities::current_domain(),
@@ -635,6 +643,7 @@ class Saddle_REST_Admin {
 					'enforced' => Saddle_Capabilities::is_domain_enforced(),
 				),
 				'drafts_only'    => Saddle_Capabilities::is_drafts_only(),
+				'rehearsal'      => Saddle_Capabilities::is_rehearsal(),
 				// The key itself never leaves the server — only whether one is
 				// set, plus a last-4 hint so the owner can recognize it.
 				'unsplash'       => array(
@@ -675,18 +684,7 @@ class Saddle_REST_Admin {
 		}
 
 		if ( array_key_exists( 'onboarded', $params ) ) {
-			update_option( 'saddle_onboarded', (bool) $request->get_param( 'onboarded' ) );
-		}
-
-		// Theme is a personal preference, not site state — user meta, and
-		// "system" (the default) simply clears it.
-		if ( array_key_exists( 'theme', $params ) ) {
-			$theme = (string) $request->get_param( 'theme' );
-			if ( 'system' === $theme ) {
-				delete_user_meta( get_current_user_id(), 'saddle_admin_theme' );
-			} else {
-				update_user_meta( get_current_user_id(), 'saddle_admin_theme', $theme );
-			}
+			Saddle_Onboarding::set_finished_flag( (bool) $request->get_param( 'onboarded' ) );
 		}
 
 		if ( array_key_exists( 'paused', $params ) ) {
@@ -701,6 +699,10 @@ class Saddle_REST_Admin {
 			Saddle_Capabilities::set_drafts_only( (bool) $request->get_param( 'drafts_only' ) );
 		}
 
+		if ( array_key_exists( 'rehearsal', $params ) ) {
+			Saddle_Capabilities::set_rehearsal( (bool) $request->get_param( 'rehearsal' ) );
+		}
+
 		// Key absent from the body ⇒ untouched; '' or null ⇒ cleared;
 		// non-empty ⇒ validated and saved.
 		if ( array_key_exists( 'unsplash_access_key', $params ) ) {
@@ -711,6 +713,15 @@ class Saddle_REST_Admin {
 		}
 
 		return self::get_settings();
+	}
+
+	/**
+	 * GET /first-look — what the first-run screen says about this site.
+	 *
+	 * @return WP_REST_Response
+	 */
+	public static function get_first_look() {
+		return new WP_REST_Response( Saddle_First_Look::summary(), 200 );
 	}
 
 	/**
@@ -915,7 +926,7 @@ class Saddle_REST_Admin {
 	}
 
 	/**
-	 * Tool-name prefixes the Permissions screen files under "Integrations".
+	 * Tool-name prefixes the single-tools list files under "Integrations".
 	 *
 	 * Derived from the live catalog rather than listed by hand. The hand-kept
 	 * list silently dropped Mailyard's wrapped tools into "Other" the moment it
@@ -943,13 +954,7 @@ class Saddle_REST_Admin {
 		// The native integrations — each only while its plugin is detected:
 		// the panel says DETECTED, and a Yoast row on a site without Yoast
 		// would be a lie.
-		$natives = array(
-			'yoast-'     => array( 'Saddle_Yoast', 'is_active' ),
-			'rank-math-' => array( 'Saddle_Rank_Math', 'is_active' ),
-			'aioseo-'    => array( 'Saddle_Aioseo', 'is_active' ),
-			'wc-'        => array( 'Saddle_WC', 'is_active' ),
-		);
-		foreach ( $natives as $prefix => $probe ) {
+		foreach ( self::native_prefixes() as $prefix => $probe ) {
 			if ( is_callable( $probe ) && call_user_func( $probe ) ) {
 				$prefixes[] = $prefix;
 			}
@@ -964,6 +969,21 @@ class Saddle_REST_Admin {
 		 * @param string[] $prefixes Tool-name prefixes.
 		 */
 		return array_values( array_unique( (array) apply_filters( 'saddle_integration_ui_prefixes', $prefixes ) ) );
+	}
+
+	/**
+	 * Saddle's own integration tools, by name prefix, with the probe that says
+	 * whether the plugin behind them is active.
+	 *
+	 * @return array<string,callable>
+	 */
+	private static function native_prefixes() {
+		return array(
+			'yoast-'     => array( 'Saddle_Yoast', 'is_active' ),
+			'rank-math-' => array( 'Saddle_Rank_Math', 'is_active' ),
+			'aioseo-'    => array( 'Saddle_Aioseo', 'is_active' ),
+			'wc-'        => array( 'Saddle_WC', 'is_active' ),
+		);
 	}
 
 	/**
@@ -983,11 +1003,20 @@ class Saddle_REST_Admin {
 		// Integrations match on the start of the name only, and before every
 		// other rule: as a substring rule further down, a partner tool such as
 		// acme-get-design-tokens was filed under "Design system".
-		foreach ( self::integration_prefixes() as $prefix ) {
-			if ( 0 === strpos( $short, $prefix ) ) {
-				$category = 'Integrations';
-				break;
+		//
+		// The longest matching prefix wins, native ones included whether or
+		// not their plugin is active: Saddle Rank's `rank-` is a prefix of
+		// Saddle's own `rank-math-`, and must not claim those tools — they are
+		// Integrations only while Rank Math is detected.
+		$listed  = self::integration_prefixes();
+		$claimed = '';
+		foreach ( array_merge( $listed, array_keys( self::native_prefixes() ) ) as $prefix ) {
+			if ( 0 === strpos( $short, $prefix ) && strlen( $prefix ) > strlen( $claimed ) ) {
+				$claimed = $prefix;
 			}
+		}
+		if ( '' !== $claimed && in_array( $claimed, $listed, true ) ) {
+			$category = 'Integrations';
 		}
 
 		$rules = array(
@@ -1002,7 +1031,7 @@ class Saddle_REST_Admin {
 			// section the owner has never seen them in.
 			'Site editor'     => array( 'template', 'global-styles', 'pattern' ),
 			'Users'           => array( 'user' ),
-			'Site & settings' => array( 'option', 'plugin', 'theme', 'cache', 'site-info' ),
+			'Site & settings' => array( 'option', 'plugin', 'theme', 'cache', 'site-info', 'self-check' ),
 			'Content'         => array( 'post', 'page', 'media', 'categor', 'tag', 'revision', 'search' ),
 		);
 
@@ -1072,6 +1101,10 @@ class Saddle_REST_Admin {
 				'lane'        => $lane,
 				'category'    => self::category_for( $short, $name ),
 				'enabled'     => Saddle_Capabilities::is_ability_enabled( $short ),
+				// False when the tool cannot run on this site: its plugin is
+				// not active, or its service has no key. Such a tool is also
+				// left out of tools/list.
+				'available'   => Saddle_Services::has_tools_available( $short ),
 			);
 		}
 
@@ -1119,9 +1152,24 @@ class Saddle_REST_Admin {
 	 * @return WP_REST_Response|WP_Error
 	 */
 	public static function update_integration( WP_REST_Request $request ) {
-		$slug    = (string) $request->get_param( 'slug' );
-		$enabled = (bool) $request->get_param( 'enabled' );
-		$result  = Saddle_Integrations::set_approved( $slug, $enabled );
+		$result = self::switch_integration( (string) $request->get_param( 'slug' ), (bool) $request->get_param( 'enabled' ) );
+		if ( is_wp_error( $result ) ) {
+			return $result;
+		}
+
+		return new WP_REST_Response( array( 'integrations' => self::integration_rows() ), 200 );
+	}
+
+	/**
+	 * Approve or switch off one third-party integration, and log it. The one
+	 * path behind POST /integrations and POST /services/{key}/enabled.
+	 *
+	 * @param string $slug    Integration slug.
+	 * @param bool   $enabled Whether to approve it.
+	 * @return true|WP_Error
+	 */
+	public static function switch_integration( $slug, $enabled ) {
+		$result = Saddle_Integrations::set_approved( $slug, $enabled );
 		if ( is_wp_error( $result ) ) {
 			return $result;
 		}
@@ -1143,11 +1191,11 @@ class Saddle_REST_Admin {
 			);
 		}
 
-		return new WP_REST_Response( array( 'integrations' => self::integration_rows() ), 200 );
+		return true;
 	}
 
 	/**
-	 * The Integrations screen's rows: enrolled integrations, then the
+	 * The Services section's rows: enrolled integrations, then the
 	 * built-in ones whose plugin is detected.
 	 *
 	 * @return array[]
@@ -1159,11 +1207,11 @@ class Saddle_REST_Admin {
 		// Built in: tools Saddle ships itself, shown only while their plugin is
 		// detected (a Yoast row on a site without Yoast would be a lie).
 		$natives = array(
-			'yoast'     => array( __( 'Yoast SEO', 'saddle' ), __( 'Yoast’s own SEO fields — titles, descriptions, robots — edited natively.', 'saddle' ), array( 'Saddle_Yoast', 'is_active' ) ),
-			'rank-math' => array( __( 'Rank Math', 'saddle' ), __( 'Rank Math’s own SEO fields, edited natively.', 'saddle' ), array( 'Saddle_Rank_Math', 'is_active' ) ),
-			'aioseo'    => array( __( 'AIOSEO', 'saddle' ), __( 'AIOSEO’s own SEO fields, edited natively.', 'saddle' ), array( 'Saddle_Aioseo', 'is_active' ) ),
-			'wc'        => array( __( 'WooCommerce', 'saddle' ), __( 'Products and orders, handled natively.', 'saddle' ), array( 'Saddle_WC', 'is_active' ) ),
-			'unsplash'  => array( __( 'Unsplash', 'saddle' ), __( 'Stock-photo search and import, built into Saddle. Needs the Access Key above.', 'saddle' ), null ),
+			'yoast'     => array( __( 'Yoast SEO', 'saddle' ), __( 'Reads and edits Yoast’s own SEO fields.', 'saddle' ), array( 'Saddle_Yoast', 'is_active' ) ),
+			'rank-math' => array( __( 'Rank Math', 'saddle' ), __( 'Reads and edits Rank Math’s own SEO fields.', 'saddle' ), array( 'Saddle_Rank_Math', 'is_active' ) ),
+			'aioseo'    => array( __( 'AIOSEO', 'saddle' ), __( 'Reads and edits AIOSEO’s own SEO fields.', 'saddle' ), array( 'Saddle_Aioseo', 'is_active' ) ),
+			'wc'        => array( __( 'WooCommerce', 'saddle' ), __( 'Products and orders.', 'saddle' ), array( 'Saddle_WC', 'is_active' ) ),
+			'unsplash'  => array( __( 'Unsplash', 'saddle' ), __( 'Stock-photo search and import, built into Saddle. Needs an Access Key under Saddle → Services.', 'saddle' ), null ),
 		);
 		foreach ( $natives as $slug => $native ) {
 			list( $title, $description, $probe ) = $native;
@@ -1192,7 +1240,7 @@ class Saddle_REST_Admin {
 		}
 
 		/**
-		 * Filter the Integrations screen's rows.
+		 * Filter the Services section's rows.
 		 *
 		 * For an add-on that wraps tools through its own engine rather than
 		 * free's catalog, so its integrations can appear here too.
@@ -1254,7 +1302,7 @@ class Saddle_REST_Admin {
 		}
 
 		if ( ! wp_is_application_passwords_available_for_user( $user ) ) {
-			return new WP_Error( 'saddle_app_passwords_unavailable', __( 'Application Passwords are turned off on this site — often because it isn’t served over HTTPS, or a security plugin disabled them.', 'saddle' ), array( 'status' => 400 ) );
+			return new WP_Error( 'saddle_app_passwords_unavailable', __( 'Application Passwords are off on this site. Serve the site over HTTPS, or turn them back on in your security plugin.', 'saddle' ), array( 'status' => 400 ) );
 		}
 
 		$name = sanitize_text_field( (string) $request->get_param( 'name' ) );
@@ -1295,6 +1343,9 @@ class Saddle_REST_Admin {
 		// The immutable ownership marker credential scoping keys on — the
 		// display name alone is user-editable and can't be trusted for it.
 		Saddle_Connection::mark_issued( $user->ID, $item['uuid'] );
+
+		// A new app starts read-only; the owner raises it per app.
+		Saddle_Access::set_role( 'key:' . $item['uuid'], 'read' );
 
 		return new WP_REST_Response(
 			array(
@@ -1423,6 +1474,7 @@ class Saddle_REST_Admin {
 		}
 
 		$app_name = (string) $item['name'];
+		$role     = Saddle_Access::role_for( 'key:' . $uuid );
 
 		// Old key first — its name must be free so the replacement can keep it,
 		// and a rotation must never leave two live keys.
@@ -1455,6 +1507,9 @@ class Saddle_REST_Admin {
 		Saddle_Connection::unmark_issued( $user->ID, $uuid );
 		Saddle_Connection::mark_issued( $user->ID, $new_item['uuid'] );
 
+		// Rotating a key replaces the secret, not what the app may do.
+		Saddle_Access::set_role( 'key:' . $new_item['uuid'], $role );
+
 		return new WP_REST_Response(
 			array(
 				'uuid'       => $new_item['uuid'],
@@ -1473,6 +1528,9 @@ class Saddle_REST_Admin {
 	/**
 	 * GET /audit-log — real entries from the Saddle_Log store.
 	 *
+	 * Optional `since` (Unix seconds, UTC) keeps only entries at or after it;
+	 * Home reads `total` with it for the week's exact counts.
+	 *
 	 * @param WP_REST_Request $request Request.
 	 * @return WP_REST_Response
 	 */
@@ -1482,10 +1540,12 @@ class Saddle_REST_Admin {
 		$page     = (int) $request->get_param( 'page' );
 		$page     = $page > 0 ? $page : 1;
 		$type     = (string) $request->get_param( 'type' );
-		$type     = in_array( $type, array( 'executed', 'denied' ), true ) ? $type : '';
+		$type     = in_array( $type, array( 'executed', 'denied', 'rehearsed' ), true ) ? $type : '';
+		$since    = absint( $request->get_param( 'since' ) );
+		$by       = 'app' === $request->get_param( 'by' ) ? 'app' : '';
 
 		$result = class_exists( 'Saddle_Log' )
-			? Saddle_Log::query( $per_page, $page, $type )
+			? Saddle_Log::query( $per_page, $page, $type, $since, $by )
 			: array(
 				'entries'     => array(),
 				'total'       => 0,
@@ -1502,5 +1562,208 @@ class Saddle_REST_Admin {
 		$result['enabled'] = true;
 
 		return new WP_REST_Response( $result, 200 );
+	}
+
+	/**
+	 * How long the owner's undo preview can be confirmed, in seconds. The
+	 * same window an app's preview gets.
+	 */
+	const UNDO_TOKEN_TTL = 900;
+
+	/**
+	 * POST /undo — the owner undoes logged changes from Home's Activity feed.
+	 *
+	 * Uses the journal saddle/undo-changes uses (Saddle_Undo) and refuses what
+	 * it refuses, with its reasons: a change edited again since, a permanent
+	 * delete, a plugin or theme update. Without `confirm_token` it returns the
+	 * plan and, when something can come back, a token; nothing changes. With
+	 * the token it undoes exactly what that preview showed, once. The undo is
+	 * journaled and logged as the owner's own step, so Activity shows it and
+	 * it can be undone in turn.
+	 *
+	 * @param WP_REST_Request $request Request with `entries` and an optional `confirm_token`.
+	 * @return WP_REST_Response|WP_Error
+	 */
+	public static function owner_undo( WP_REST_Request $request ) {
+		// The owner's step only. An app undoes through its own tool, which is
+		// tiered and gated; a Saddle key never reaches this route anyway
+		// (Saddle_Connection::scope_credentials), and this holds if a filter
+		// widens that.
+		if ( '' !== Saddle_Access::current_connection() ) {
+			return new WP_Error(
+				'saddle_owner_only',
+				__( 'Only the site owner can undo from here. Apps use their own undo tool.', 'saddle' ),
+				array( 'status' => 403 )
+			);
+		}
+
+		$ids = array_values( array_unique( array_filter( array_map( 'absint', (array) $request->get_param( 'entries' ) ) ) ) );
+		$ids = array_slice( $ids, 0, Saddle_Undo::MAX_ENTRIES );
+		sort( $ids );
+		if ( ! $ids ) {
+			return new WP_Error( 'saddle_empty', __( 'Choose at least one change to undo.', 'saddle' ), array( 'status' => 400 ) );
+		}
+
+		// As the owner: a setting, theme or plugin change is the owner's to
+		// undo here, whatever the old site-wide access level says.
+		$plan    = Saddle_Undo_Steps::as_owner(
+			static function () use ( $ids ) {
+				return Saddle_Undo::plan( $ids );
+			}
+		);
+		$unknown = array_values( array_diff( $ids, wp_list_pluck( $plan, 'id' ) ) );
+		$ready   = count( wp_list_filter( $plan, array( 'status' => 'ready' ) ) );
+		$token   = trim( (string) $request->get_param( 'confirm_token' ) );
+
+		if ( '' === $token ) {
+			$preview = array(
+				'entries' => $plan,
+				'unknown' => $unknown,
+				'ready'   => $ready,
+			);
+			if ( $ready ) {
+				$preview['confirm_token'] = self::issue_undo_token( $ids, $plan );
+				$preview['expires_in']    = self::UNDO_TOKEN_TTL;
+			}
+			return new WP_REST_Response( $preview, 200 );
+		}
+
+		$valid = self::consume_undo_token( $token, $ids, $plan );
+		if ( is_wp_error( $valid ) ) {
+			return $valid;
+		}
+
+		// Journaled like the tool's own undo, so this undo can be undone too.
+		$done   = array();
+		$undone = array();
+		Saddle_Journal::open( 'saddle/undo-changes' );
+		try {
+			$done   = Saddle_Undo_Steps::as_owner(
+				static function () use ( $ids ) {
+					return Saddle_Undo::apply( $ids );
+				}
+			);
+			$undone = array_values( wp_list_filter( $done, array( 'status' => 'undone' ) ) );
+			if ( $undone ) {
+				Saddle_Log::record(
+					array(
+						'action'  => 'undo-changes',
+						'target'  => implode( ',', $ids ),
+						'summary' => self::undo_summary( $undone ),
+					)
+				);
+			}
+		} finally {
+			Saddle_Journal::close( 'saddle/undo-changes' );
+		}
+
+		return new WP_REST_Response(
+			array(
+				'undone'  => count( $undone ),
+				'entries' => $done,
+				'unknown' => $unknown,
+			),
+			200
+		);
+	}
+
+	/**
+	 * The log line for the owner's undo: what came back.
+	 *
+	 * @param array[] $undone Reports with status `undone`.
+	 * @return string
+	 */
+	private static function undo_summary( array $undone ) {
+		if ( 1 === count( $undone ) ) {
+			return sprintf(
+				/* translators: %s: the change that was undone, as the activity log recorded it. */
+				__( 'Undid this change: %s', 'saddle' ),
+				$undone[0]['summary']
+			);
+		}
+		return sprintf(
+			/* translators: %d: number of changes undone. */
+			_n( 'Undid %d change.', 'Undid %d changes.', count( $undone ), 'saddle' ),
+			count( $undone )
+		);
+	}
+
+	/**
+	 * Issue the token that confirms one owner undo preview. One per owner at a
+	 * time: a new preview replaces the last. Bound to the entries and to what
+	 * the preview showed; only its hash is stored.
+	 *
+	 * @param int[]   $ids  Sorted entry ids.
+	 * @param array[] $plan Saddle_Undo::plan() for them.
+	 * @return string
+	 */
+	private static function issue_undo_token( array $ids, array $plan ) {
+		$token = wp_generate_password( 32, false, false );
+		set_transient(
+			self::undo_token_key(),
+			array(
+				'hash' => hash( 'sha256', $token ),
+				'ids'  => implode( ',', $ids ),
+				'plan' => self::plan_fingerprint( $plan ),
+			),
+			self::UNDO_TOKEN_TTL
+		);
+		return $token;
+	}
+
+	/**
+	 * Check and use up an owner undo token. Single use: it is gone after any
+	 * attempt, matched or not.
+	 *
+	 * @param string  $token Token from the preview.
+	 * @param int[]   $ids   Sorted entry ids.
+	 * @param array[] $plan  The plan now.
+	 * @return true|WP_Error
+	 */
+	private static function consume_undo_token( $token, array $ids, array $plan ) {
+		$stored = get_transient( self::undo_token_key() );
+		delete_transient( self::undo_token_key() );
+
+		if ( ! is_array( $stored ) || empty( $stored['hash'] ) || ! hash_equals( (string) $stored['hash'], hash( 'sha256', $token ) )
+			|| implode( ',', $ids ) !== (string) $stored['ids'] ) {
+			return new WP_Error(
+				'saddle_undo_token',
+				__( 'That preview has expired or was already used. Choose Undo again.', 'saddle' ),
+				array( 'status' => 403 )
+			);
+		}
+
+		if ( ! hash_equals( (string) $stored['plan'], self::plan_fingerprint( $plan ) ) ) {
+			return new WP_Error(
+				'saddle_undo_changed',
+				__( 'Something changed since the preview. Choose Undo again to see what comes back.', 'saddle' ),
+				array( 'status' => 409 )
+			);
+		}
+
+		return true;
+	}
+
+	/**
+	 * What a preview showed, as a digest: each entry's status and steps.
+	 *
+	 * @param array[] $plan Saddle_Undo::plan().
+	 * @return string
+	 */
+	private static function plan_fingerprint( array $plan ) {
+		$shown = array();
+		foreach ( $plan as $report ) {
+			$shown[] = array( $report['id'], $report['status'], $report['steps'] );
+		}
+		return hash( 'sha256', (string) wp_json_encode( $shown ) );
+	}
+
+	/**
+	 * Where the current owner's undo token waits.
+	 *
+	 * @return string
+	 */
+	private static function undo_token_key() {
+		return 'saddle_owner_undo_' . get_current_user_id();
 	}
 }

@@ -2,12 +2,12 @@
 /**
  * Plugin Name:       Saddle
  * Plugin URI:        https://saddle.to
- * Description:       Connect AI agents to your WordPress site through MCP. Manage posts, pages, and media.
- * Version:           1.3.0
+ * Description:       Let Claude, ChatGPT and Cursor work on your site through MCP. Each app starts read-only, and every delete asks you first.
+ * Version:           1.5.0
  * Requires at least: 6.9
  * Requires PHP:      7.4
  * Author:            PlugPress
- * Author URI:        https://plugpress.io/
+ * Author URI:        https://saddle.to
  * License:           GPL-2.0-or-later
  * License URI:       https://www.gnu.org/licenses/gpl-2.0.html
  * Text Domain:       saddle
@@ -18,7 +18,7 @@
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'SADDLE_VERSION', '1.3.0' );
+define( 'SADDLE_VERSION', '1.5.0' );
 define( 'SADDLE_FILE', __FILE__ );
 define( 'SADDLE_DIR', plugin_dir_path( __FILE__ ) );
 define( 'SADDLE_URL', plugin_dir_url( __FILE__ ) );
@@ -27,7 +27,12 @@ define( 'SADDLE_MIN_WP', '6.9' );
 // Deliberately decoupled from SADDLE_VERSION: addons feature-detect this
 // constant (never a plugin-version floor), and it bumps ONLY on breaking
 // changes to the wp.hooks seams or the ui context object.
-define( 'SADDLE_SHELL_VERSION', 1 );
+//
+// 2 (the unified admin, #274): the in-page nav is gone, so a
+// `saddle.admin.tabs` entry renders as a section on Settings instead of a
+// page of its own; `screens`, `homeCards`, `connectionCards` and the `mount`
+// action are new. Everything a v1 addon registers still renders.
+define( 'SADDLE_SHELL_VERSION', 2 );
 
 // The saddle/wc-* tools use only WooCommerce's CRUD API (wc_get_products,
 // wc_get_orders), never raw post/postmeta queries, so they are safe with
@@ -56,6 +61,7 @@ require_once SADDLE_DIR . 'includes/class-saddle-recipes.php';
 require_once SADDLE_DIR . 'includes/class-saddle-blocks-echo.php';
 require_once SADDLE_DIR . 'includes/lint/interface-saddle-lint-accessor.php';
 require_once SADDLE_DIR . 'includes/lint/interface-saddle-lint-style-accessor.php';
+require_once SADDLE_DIR . 'includes/lint/interface-saddle-lint-link-accessor.php';
 require_once SADDLE_DIR . 'includes/lint/class-saddle-lint.php';
 require_once SADDLE_DIR . 'includes/lint/class-saddle-lint-rule.php';
 require_once SADDLE_DIR . 'includes/lint/class-saddle-lint-color.php';
@@ -72,6 +78,7 @@ require_once SADDLE_DIR . 'includes/lint/rules/class-rule-featured-plan.php';
 require_once SADDLE_DIR . 'includes/lint/rules/class-rule-text-contrast.php';
 require_once SADDLE_DIR . 'includes/lint/rules/class-rule-missing-alt.php';
 require_once SADDLE_DIR . 'includes/lint/rules/class-rule-heading-order.php';
+require_once SADDLE_DIR . 'includes/lint/rules/class-rule-link-text.php';
 require_once SADDLE_DIR . 'includes/render/interface-saddle-render-accessor.php';
 require_once SADDLE_DIR . 'includes/render/class-saddle-render.php';
 require_once SADDLE_DIR . 'includes/render/class-saddle-render-gutenberg-accessor.php';
@@ -99,19 +106,30 @@ require_once SADDLE_DIR . 'includes/lint/rules/class-rule-unknown-module.php';
 require_once SADDLE_DIR . 'includes/preview/class-saddle-preview.php';
 require_once SADDLE_DIR . 'includes/verify/class-saddle-verify.php';
 require_once SADDLE_DIR . 'includes/class-saddle-capabilities.php';
+require_once SADDLE_DIR . 'includes/class-saddle-access.php';
 require_once SADDLE_DIR . 'includes/class-saddle-approval.php';
 require_once SADDLE_DIR . 'includes/class-saddle-context.php';
 require_once SADDLE_DIR . 'includes/class-saddle-context-bundle.php';
 require_once SADDLE_DIR . 'includes/class-saddle-playbook.php';
 require_once SADDLE_DIR . 'includes/class-saddle-skills.php';
+require_once SADDLE_DIR . 'includes/class-saddle-prompts.php';
 require_once SADDLE_DIR . 'includes/class-saddle-memory.php';
 require_once SADDLE_DIR . 'includes/class-saddle-log.php';
+require_once SADDLE_DIR . 'includes/class-saddle-journal.php';
+require_once SADDLE_DIR . 'includes/class-saddle-undo.php';
+require_once SADDLE_DIR . 'includes/class-saddle-undo-steps.php';
+require_once SADDLE_DIR . 'includes/class-saddle-rehearsal.php';
+require_once SADDLE_DIR . 'includes/class-saddle-post-types.php';
+require_once SADDLE_DIR . 'includes/class-saddle-update-runner.php';
 require_once SADDLE_DIR . 'includes/class-saddle-unsplash.php';
 require_once SADDLE_DIR . 'includes/class-saddle-connection.php';
 require_once SADDLE_DIR . 'includes/class-saddle-http.php';
 require_once SADDLE_DIR . 'includes/class-saddle-accessors.php';
 require_once SADDLE_DIR . 'includes/class-saddle-integration-engine.php';
 require_once SADDLE_DIR . 'includes/class-saddle-integrations.php';
+require_once SADDLE_DIR . 'includes/class-saddle-services-connector.php';
+require_once SADDLE_DIR . 'includes/class-saddle-service-sources.php';
+require_once SADDLE_DIR . 'includes/class-saddle-services.php';
 require_once SADDLE_DIR . 'includes/trait-saddle-mutation-log.php';
 require_once SADDLE_DIR . 'includes/integrations/class-saddle-seo-advice.php';
 require_once SADDLE_DIR . 'includes/integrations/yoast/class-saddle-yoast.php';
@@ -125,10 +143,13 @@ require_once SADDLE_DIR . 'includes/integrations/woocommerce/class-saddle-wc.php
 require_once SADDLE_DIR . 'includes/integrations/class-saddle-seo-skills.php';
 require_once SADDLE_DIR . 'includes/class-saddle-mcp.php';
 require_once SADDLE_DIR . 'includes/class-saddle-mcp-diagnostics.php';
+require_once SADDLE_DIR . 'includes/class-saddle-connections.php';
+require_once SADDLE_DIR . 'includes/class-saddle-connection-apps.php';
 
-// Adapter-only, and absent from the WordPress.org build along with the library
-// itself — file_exists() is what makes that build .org-safe, exactly as it is
-// for class-saddle-updater.php. Both degrade to no-ops.
+// Adapter-only. class-saddle-bundled-adapter.php is absent from every zip along
+// with the library itself, so file_exists() makes it a no-op there, exactly as
+// for class-saddle-updater.php. class-saddle-mcp-compat.php ships on purpose
+// (#111): a site may run the official MCP Adapter plugin, which it patches.
 foreach ( array( 'class-saddle-bundled-adapter.php', 'class-saddle-mcp-compat.php' ) as $saddle_adapter_file ) {
 	if ( file_exists( SADDLE_DIR . 'includes/' . $saddle_adapter_file ) ) {
 		require_once SADDLE_DIR . 'includes/' . $saddle_adapter_file;
@@ -142,7 +163,24 @@ require_once SADDLE_DIR . 'includes/oauth/class-saddle-oauth-clients.php';
 require_once SADDLE_DIR . 'includes/oauth/class-saddle-oauth-endpoints.php';
 require_once SADDLE_DIR . 'includes/oauth/class-saddle-oauth-consent.php';
 require_once SADDLE_DIR . 'includes/oauth/class-saddle-oauth-bearer.php';
+require_once SADDLE_DIR . 'includes/class-saddle-first-look.php';
+require_once SADDLE_DIR . 'includes/class-saddle-onboarding.php';
+require_once SADDLE_DIR . 'includes/class-saddle-modules.php';
+require_once SADDLE_DIR . 'includes/class-saddle-settings-registry.php';
+require_once SADDLE_DIR . 'includes/class-saddle-settings-guard.php';
+require_once SADDLE_DIR . 'includes/class-saddle-settings-view.php';
+require_once SADDLE_DIR . 'includes/class-saddle-core-settings.php';
+require_once SADDLE_DIR . 'includes/class-saddle-modules-view.php';
+require_once SADDLE_DIR . 'includes/class-saddle-notices.php';
 require_once SADDLE_DIR . 'includes/admin/class-saddle-rest.php';
+require_once SADDLE_DIR . 'includes/admin/class-saddle-notices-admin.php';
+require_once SADDLE_DIR . 'includes/admin/class-saddle-connections-rest.php';
+require_once SADDLE_DIR . 'includes/admin/class-saddle-approvals-rest.php';
+require_once SADDLE_DIR . 'includes/admin/class-saddle-services-rest.php';
+require_once SADDLE_DIR . 'includes/admin/class-saddle-onboarding-rest.php';
+require_once SADDLE_DIR . 'includes/admin/class-saddle-modules-rest.php';
+require_once SADDLE_DIR . 'includes/admin/class-saddle-nav-icons.php';
+require_once SADDLE_DIR . 'includes/admin/class-saddle-module-nav.php';
 require_once SADDLE_DIR . 'includes/admin/class-saddle-settings.php';
 
 /*
@@ -220,11 +258,21 @@ final class Saddle {
 		add_action( 'saddle_flush_cache', array( 'Saddle_Context_Bundle', 'flush' ) );
 		add_filter( 'saddle_context_sections', array( 'Saddle_Memory', 'context_section' ) );
 		add_action( 'rest_api_init', array( 'Saddle_REST_Admin', 'register_routes' ) );
+		Saddle_Notices_Admin::register();
 		add_action( 'rest_api_init', array( 'Saddle_Connection', 'register_routes' ) );
 		add_action( 'rest_api_init', array( 'Saddle_MCP_Diagnostics', 'register_routes' ) );
 		add_action( 'init', array( 'Saddle_Unsplash', 'register_taxonomy' ) );
 		Saddle_Unsplash::register_admin_hooks();
-		add_action( 'admin_menu', array( 'Saddle_Settings', 'register_menu' ) );
+		// Unsplash in Settings → Connectors, where core has the registry.
+		Saddle_Services_Connector::register_hooks();
+		// Priority 9: the Saddle menu exists before a sibling plugin adds to it
+		// at the default 10. Its order is settled once every plugin has added
+		// its items (see Saddle_Settings::order_submenu()).
+		add_action( 'admin_menu', array( 'Saddle_Settings', 'register_menu' ), 9 );
+		add_action( 'admin_menu', array( 'Saddle_Settings', 'order_submenu' ), 999 );
+		add_action( 'admin_init', array( 'Saddle_Settings', 'redirect_legacy' ) );
+		add_filter( 'plugin_action_links_' . plugin_basename( SADDLE_FILE ), array( 'Saddle_Settings', 'action_links' ) );
+		add_action( 'admin_enqueue_scripts', array( 'Saddle_Modules', 'register_palette' ), 1 );
 		add_action( 'admin_enqueue_scripts', array( 'Saddle_Settings', 'enqueue_assets' ) );
 		add_action( Saddle_Approval::GC_HOOK, array( 'Saddle_Approval', 'gc' ) );
 		add_action( Saddle_Approval::GC_HOOK, array( 'Saddle_Log', 'gc' ) );
@@ -250,18 +298,50 @@ final class Saddle {
 		// exists alongside Application Passwords rather than replacing them.
 		Saddle_OAuth::register();
 
+		// The connection registry: which app each credential is, and whether it
+		// has made its first tool call. Observes the MCP route on either
+		// transport, and forgets a credential when it is revoked.
+		Saddle_Connections::register();
+		// Per-app access roles: the migration and the key clean-up.
+		Saddle_Access::register();
+		add_action( 'rest_api_init', array( 'Saddle_Connections_REST', 'register_routes' ) );
+		add_action( 'rest_api_init', array( 'Saddle_Approvals_REST', 'register_routes' ) );
+		add_action( 'rest_api_init', array( 'Saddle_Services_REST', 'register_routes' ) );
+		add_action( 'rest_api_init', array( 'Saddle_Modules_REST', 'register_routes' ) );
+
+		// First-run and module onboarding state (#277).
+		add_action( 'rest_api_init', array( 'Saddle_Onboarding_REST', 'register_routes' ) );
+
+		// The background update runner: hooks its one-shot cron event so a run
+		// queued by update-plugin / update-theme fires even when the abilities
+		// themselves are not loaded on that request.
+		Saddle_Update_Runner::init();
+
+		// The change journal: records what each saddle/* tool replaces, so the
+		// log entry for that call can be undone (saddle/undo-changes).
+		Saddle_Journal::init();
+
+		// Rehearsal mode wraps every write tool at registration, so it has to
+		// be hooked before wp_abilities_api_init fires.
+		Saddle_Rehearsal::init();
+
 		// The MCP surface and abilities require core's Abilities API (WP 6.9+).
 		if ( self::abilities_api_available() ) {
 			require_once SADDLE_DIR . 'includes/abilities/core-content.php';
 			require_once SADDLE_DIR . 'includes/abilities/blocks.php';
 			require_once SADDLE_DIR . 'includes/abilities/site-editor.php';
+			require_once SADDLE_DIR . 'includes/abilities/site-editor-writes.php';
 			require_once SADDLE_DIR . 'includes/abilities/site.php';
+			require_once SADDLE_DIR . 'includes/abilities/updates.php';
 			require_once SADDLE_DIR . 'includes/abilities/users.php';
 			require_once SADDLE_DIR . 'includes/abilities/context.php';
 			require_once SADDLE_DIR . 'includes/abilities/lint.php';
 			require_once SADDLE_DIR . 'includes/abilities/render.php';
 			require_once SADDLE_DIR . 'includes/abilities/verify.php';
 			require_once SADDLE_DIR . 'includes/abilities/memory.php';
+			require_once SADDLE_DIR . 'includes/abilities/undo.php';
+			require_once SADDLE_DIR . 'includes/abilities/modules.php';
+			require_once SADDLE_DIR . 'includes/abilities/menus.php';
 			require_once SADDLE_DIR . 'includes/abilities/unsplash.php';
 			require_once SADDLE_DIR . 'includes/abilities/yoast.php';
 			require_once SADDLE_DIR . 'includes/abilities/rank-math.php';
@@ -275,13 +355,19 @@ final class Saddle {
 			add_action( 'wp_abilities_api_init', 'saddle_register_abilities' );
 			add_action( 'wp_abilities_api_init', 'saddle_register_block_abilities' );
 			add_action( 'wp_abilities_api_init', 'saddle_register_site_editor_abilities' );
+			add_action( 'wp_abilities_api_init', 'saddle_register_site_editor_write_abilities' );
 			add_action( 'wp_abilities_api_init', 'saddle_register_site_abilities' );
+			add_action( 'wp_abilities_api_init', 'saddle_register_update_abilities' );
 			add_action( 'wp_abilities_api_init', 'saddle_register_user_abilities' );
 			add_action( 'wp_abilities_api_init', 'saddle_register_context_abilities' );
 			add_action( 'wp_abilities_api_init', 'saddle_register_lint_abilities' );
 			add_action( 'wp_abilities_api_init', 'saddle_register_render_abilities' );
 			add_action( 'wp_abilities_api_init', 'saddle_register_verify_abilities' );
 			add_action( 'wp_abilities_api_init', 'saddle_register_memory_abilities' );
+			add_action( 'wp_abilities_api_init', 'saddle_register_undo_abilities' );
+			add_action( 'wp_abilities_api_init', 'saddle_register_module_abilities' );
+			add_filter( 'saddle_context_sections', array( 'Saddle_Module_Abilities', 'context_section' ) );
+			add_action( 'wp_abilities_api_init', 'saddle_register_menu_abilities' );
 			add_action( 'wp_abilities_api_init', 'saddle_register_unsplash_abilities' );
 			// Native SEO and WooCommerce integrations register at 30 behind
 			// saddle_register_ability_once(): an older add-on that still
@@ -298,6 +384,7 @@ final class Saddle {
 			// plugins' own abilities exist to discover.
 			add_action( 'wp_abilities_api_init', array( 'Saddle_Integrations', 'register_wrappers' ), 30 );
 			add_filter( 'saddle_context_sections', array( 'Saddle_Integrations', 'context_section' ) );
+			add_filter( 'saddle_context_sections', array( 'Saddle_Services', 'context_section' ) );
 			Saddle_Seo_Skills::register();
 			Saddle_Divi_Context::register();
 
@@ -329,26 +416,21 @@ final class Saddle {
 	 */
 	public static function setup_mcp_transport() {
 		// Saddle declares exactly one MCP endpoint: /saddle/v1/mcp. The adapter
-		// would otherwise stand up a second of its own at
-		// /wp-json/mcp/mcp-adapter-default-server, serving discover-abilities,
-		// get-ability-info and execute-ability — and Saddle's abilities are all
-		// `mcp.public`, so execute-ability can reach them.
+		// also stands up a shared one at /wp-json/mcp/mcp-adapter-default-server
+		// (discover-abilities, get-ability-info, execute-ability) for every
+		// ability marked `mcp.public` — with no transport permission callback,
+		// so none of the legible 401s, OAuth challenge or traffic trace Saddle's
+		// own endpoint has (issue #86). Saddle's tools are no longer marked
+		// public (saddle_ability_meta()), so they never appear there.
 		//
-		// Not a tier bypass: every Saddle ability gates itself, so the access
-		// levels and the approval gate hold whichever transport calls. But that
-		// server is registered with no transport permission callback, so it
-		// falls back to a bare current_user_can('read') and gets none of what
-		// Saddle's own endpoint has — the legible 401s, the OAuth challenge, or
-		// the traffic trace. It is a public surface we never declared,
-		// documented, or intended to ship (issue #86).
-		//
-		// Registered here, on plugins_loaded, because the adapter creates that
-		// server inside its own init — before it fires `mcp_adapter_init` — so
-		// anything later is too late. Third-party hook: the name is the
-		// adapter's, and this applies to a standalone copy of that plugin as
-		// much as to the bundled one, which is why it sits outside the
-		// class_exists() below.
-		add_filter( 'mcp_adapter_create_default_server', '__return_false' );
+		// That server is not Saddle's to switch off for everyone, though:
+		// Gravity Forms' "Site MCP" mode and any plugin like it serve their
+		// tools through it (issue #219). So it is dropped only on a site where
+		// nothing else exposes an ability to it — a Saddle-only site keeps the
+		// single endpoint #86 decided on. Third-party hook, the adapter's name;
+		// it fires on the bundled copy and on a standalone one alike, which is
+		// why it sits outside the class_exists() below.
+		add_action( 'mcp_adapter_init', array( 'Saddle_MCP', 'limit_default_server' ), 5 );
 
 		// Absent from the WordPress.org build, together with the library it
 		// loads. Guarded at the point of use, per the house rule — a guard that
@@ -413,12 +495,34 @@ final class Saddle {
 	}
 
 	/**
-	 * Whether the official WordPress MCP Adapter library is available.
+	 * Whether the official WordPress MCP Adapter library is available, at a
+	 * version Saddle can serve on.
 	 *
 	 * @return bool
 	 */
 	public static function adapter_available() {
-		return class_exists( '\\WP\\MCP\\Core\\McpAdapter' );
+		return class_exists( '\\WP\\MCP\\Core\\McpAdapter' ) && self::adapter_is_current();
+	}
+
+	/**
+	 * Whether the loaded adapter has the API Saddle's server is built on.
+	 *
+	 * WooCommerce 11 bundles MCP Adapter 0.1.0 and autoloads it on every
+	 * request. That copy has no McpPrompt::fromArray(), so handing it the
+	 * route fatalled every REST request on the site, admin included. It also
+	 * lacks the three hooks Saddle's server depends on:
+	 * `mcp_adapter_initialize_response` (the site context in the handshake),
+	 * `mcp_adapter_tools_list` (only the tools this app may call) and
+	 * `mcp_adapter_prompts_list`. All four arrived together in 0.5.0, and the
+	 * method is the one Saddle calls, so it is the probe. With an older copy
+	 * the built-in transport serves the route and Saddle never starts that
+	 * adapter itself.
+	 *
+	 * @param string $prompt_class The adapter's prompt class. A parameter only so the probe can be tested.
+	 * @return bool
+	 */
+	public static function adapter_is_current( $prompt_class = '\\WP\\MCP\\Domain\\Prompts\\McpPrompt' ) {
+		return method_exists( $prompt_class, 'fromArray' );
 	}
 
 
@@ -473,6 +577,13 @@ final class Saddle {
 		if ( $timestamp ) {
 			wp_unschedule_event( $timestamp, Saddle_Approval::GC_HOOK );
 		}
+		// A queued update run must not fire while Saddle is inactive. The run
+		// records stay (uninstall removes them).
+		wp_clear_scheduled_hook( Saddle_Update_Runner::HOOK );
+
+		// Nothing confines Saddle's keys while it is off, so they go now and
+		// apps connect again after reactivation (#319).
+		Saddle_Connection::revoke_issued_keys();
 	}
 }
 

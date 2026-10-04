@@ -1,21 +1,22 @@
 /**
- * Guidance — how your AI should behave.
+ * Context — what every connected app knows about this site (#274).
  *
- * Three parts, in plain terms:
- *  - "What your AI knows" — the read-only context Saddle writes automatically
- *    from your site and active plugins, shown for transparency.
- *  - "Your instructions" — free text you write for every connected AI.
- *  - "Skills" — named playbook files (.md) you install; every AI sees the
- *    list and reads a playbook when a task matches it.
+ * Was Settings → Guidance. Laid out like a context sheet an owner reads and
+ * corrects, top to bottom:
+ *  - About your site: the owner's instructions as named rows showing their
+ *    text; Edit opens one field at a time (see context-fields.js — stored as
+ *    sections of the one instructions text every agent reads).
+ *  - Skills — playbook files (.md) you install; every app sees the list and
+ *    reads one when a task matches.
+ *  - Memory — what the apps noted as they worked, and what you pinned.
+ *  - What apps see — what Saddle tells every app automatically, from the
+ *    site itself (collapsed).
  */
 import { useState, useEffect, useRef } from '@wordpress/element';
 import {
 	Button,
 	Notice,
-	Spinner,
-	Card,
-	CardHeader,
-	CardContent,
+	Skeleton,
 	Badge,
 	Textarea,
 	Switch,
@@ -26,22 +27,14 @@ import {
 	Drawer,
 	useConfirm,
 	toast,
-	PageHeader,
 	HelpTip,
 } from '@plugpress/ui';
 import { __, sprintf } from '@wordpress/i18n';
 import { api } from '../api';
-// A card title with an optional "?" help affordance beside it — keeps the long
-// explanation off the page while staying one hover/tap away. Rides the DS
-// HelpTip (content via children; 14px icon).
-function Heading( { children, help } ) {
-	return (
-		<span className="saddle-guide__heading">
-			{ children }
-			{ help && <HelpTip>{ help }</HelpTip> }
-		</span>
-	);
-}
+import { FIELDS, parseFields, serializeFields } from '../context-fields';
+import { skillMarkdown, skillToReplace } from '../skills-logic';
+import Memory from './Memory';
+import SectionHeader from './SectionHeader';
 
 // Render the auto-generated context (lightweight markdown: `# headings`,
 // `- bullets`, paragraphs) as a readable document instead of raw monospace, so
@@ -98,25 +91,132 @@ function renderContext( text ) {
 	return nodes;
 }
 
+/**
+ * One field of the context sheet as a row: its name, its text cut to one line
+ * (or "Not written yet"), and Edit / Add. Edit opens the textarea under the
+ * row; Save keeps it, Cancel drops it.
+ *
+ * @param {Object}   props
+ * @param {Object}   props.field    From FIELDS.
+ * @param {string}   props.saved    Saved text.
+ * @param {boolean}  props.open     Whether the textarea is open.
+ * @param {string}   props.draft    Text in the textarea.
+ * @param {boolean}  props.saving   Whether a save is running.
+ * @param {Function} props.onOpen   Opens this field.
+ * @param {Function} props.onChange Called with the new text.
+ * @param {Function} props.onSave   Saves the draft.
+ * @param {Function} props.onCancel Closes without saving.
+ */
+function ContextField( {
+	field,
+	saved,
+	open,
+	draft,
+	saving,
+	onOpen,
+	onChange,
+	onSave,
+	onCancel,
+} ) {
+	const id = `saddle-field-context-${ field.key }`;
+	// Opening a field puts the cursor in it.
+	useEffect( () => {
+		if ( open ) {
+			document.getElementById( id )?.focus();
+		}
+	}, [ open, id ] );
+	const text = saved.replace( /\s+/g, ' ' ).trim();
+	return (
+		<div className="saddle-context-field">
+			<Row
+				title={
+					<span className="saddle-context-field__label">
+						{ field.label }
+						<HelpTip>{ field.hint }</HelpTip>
+					</span>
+				}
+				description={
+					text ? (
+						<span
+							className="saddle-context-field__text"
+							title={ saved }
+						>
+							{ text }
+						</span>
+					) : (
+						<span className="saddle-context-field__empty">
+							{ __( 'Not written yet', 'saddle' ) }
+						</span>
+					)
+				}
+				actions={
+					! open && (
+						<Button variant="link" size="sm" onClick={ onOpen }>
+							{ text
+								? __( 'Edit', 'saddle' )
+								: __( 'Add', 'saddle' ) }
+						</Button>
+					)
+				}
+			/>
+			{ open && (
+				<div className="saddle-context-field__edit">
+					<Textarea
+						id={ id }
+						value={ draft }
+						onChange={ ( e ) => onChange( e.target.value ) }
+						rows={ 4 }
+						placeholder={ field.placeholder }
+						aria-label={ field.label }
+					/>
+					<div className="saddle-context-field__actions">
+						<Button
+							variant="secondary"
+							size="sm"
+							onClick={ onSave }
+							loading={ saving }
+							disabled={ saving || draft === saved }
+						>
+							{ __( 'Save', 'saddle' ) }
+						</Button>
+						<Button
+							variant="ghost"
+							size="sm"
+							onClick={ onCancel }
+							disabled={ saving }
+						>
+							{ __( 'Cancel', 'saddle' ) }
+						</Button>
+					</div>
+				</div>
+			) }
+		</div>
+	);
+}
+
 export default function Guidance() {
 	const confirm = useConfirm();
 	const [ system, setSystem ] = useState( '' );
-	const [ user, setUser ] = useState( '' );
-	const [ savedUser, setSavedUser ] = useState( '' );
+	const [ savedFields, setSavedFields ] = useState( () => parseFields( '' ) );
+	// The one field being edited, and what is typed into it so far.
+	const [ editing, setEditing ] = useState( null );
+	const [ draft, setDraft ] = useState( '' );
 	const [ loading, setLoading ] = useState( true );
 	const [ saving, setSaving ] = useState( false );
 	const [ loadError, setLoadError ] = useState( null );
 	const [ showRaw, setShowRaw ] = useState( false );
 	const [ skills, setSkills ] = useState( [] );
 	const [ drawerSkill, setDrawerSkill ] = useState( null );
+	// The open skill's text while the owner edits it in the drawer, or null.
+	const [ skillDraft, setSkillDraft ] = useState( null );
+	const [ skillSaving, setSkillSaving ] = useState( false );
 	const fileInput = useRef( null );
 
 	useEffect( () => {
 		api( 'context' )
 			.then( ( res ) => {
 				setSystem( res.system || '' );
-				setUser( res.user || '' );
-				setSavedUser( res.user || '' );
+				setSavedFields( parseFields( res.user ) );
 			} )
 			.catch( ( e ) => setLoadError( e.message ) )
 			.finally( () => setLoading( false ) );
@@ -132,19 +232,79 @@ export default function Guidance() {
 			.then( ( res ) => setSystem( res.system || '' ) )
 			.catch( () => {} );
 
-	const installSkillFile = ( file ) => {
+	// A file whose skill name is already installed asks first (P14): saving
+	// it replaces that skill's text, or stands in for a built-in one.
+	const installSkillFile = async ( file ) => {
 		if ( ! file ) {
 			return;
 		}
-		file.text().then( ( md ) => {
-			api( 'skills', { method: 'POST', data: { md } } )
-				.then( ( res ) => {
-					setSkills( res.skills || [] );
-					toast.success( __( 'Skill installed.', 'saddle' ) );
-					refreshContext();
-				} )
-				.catch( ( e ) => toast.error( e.message ) );
-		} );
+		const md = await file.text();
+		const existing = skillToReplace( skills, md );
+		if ( existing ) {
+			const ok = await confirm( {
+				title: sprintf(
+					/* translators: %s: skill name. */
+					__( 'Replace the skill “%s”?', 'saddle' ),
+					existing.name
+				),
+				description: existing.builtin
+					? __(
+							'Apps will read this file instead of the built-in skill.',
+							'saddle'
+					  )
+					: __(
+							'This file replaces the text you have now.',
+							'saddle'
+					  ),
+				confirmLabel: __( 'Replace', 'saddle' ),
+				cancelLabel: __( 'Cancel', 'saddle' ),
+			} );
+			if ( ! ok ) {
+				return;
+			}
+		}
+		api( 'skills', { method: 'POST', data: { md } } )
+			.then( ( res ) => {
+				setSkills( res.skills || [] );
+				toast.success(
+					existing
+						? __( 'Skill replaced.', 'saddle' )
+						: __( 'Skill installed.', 'saddle' )
+				);
+				refreshContext();
+			} )
+			.catch( ( e ) => toast.error( e.message ) );
+	};
+
+	const openSkill = ( skill ) => {
+		setSkillDraft( null );
+		setDrawerSkill( skill );
+	};
+
+	// Edit in place: the skill keeps its name and description, and its text
+	// is saved through the same route an upload uses (P14).
+	const saveSkillText = () => {
+		if ( ! drawerSkill || null === skillDraft ) {
+			return;
+		}
+		setSkillSaving( true );
+		api( 'skills', {
+			method: 'POST',
+			data: { md: skillMarkdown( drawerSkill, skillDraft ) },
+		} )
+			.then( ( res ) => {
+				const list = res.skills || [];
+				setSkills( list );
+				setDrawerSkill(
+					list.find( ( s ) => s.name === drawerSkill.name ) ||
+						drawerSkill
+				);
+				setSkillDraft( null );
+				toast.success( __( 'Saved.', 'saddle' ) );
+				refreshContext();
+			} )
+			.catch( ( e ) => toast.error( e.message ) )
+			.finally( () => setSkillSaving( false ) );
 	};
 
 	const toggleSkill = ( skill ) => {
@@ -176,141 +336,84 @@ export default function Guidance() {
 		}
 		api( `skills/${ skill.name }`, { method: 'DELETE' } )
 			.then( ( res ) => {
+				setDrawerSkill( null );
 				setSkills( res.skills || [] );
 				refreshContext();
 			} )
 			.catch( ( e ) => toast.error( e.message ) );
 	};
 
+	const openField = ( key ) => {
+		setEditing( key );
+		setDraft( savedFields[ key ] );
+	};
+
 	const save = () => {
 		setSaving( true );
-		api( 'context', { method: 'POST', data: { user } } )
+		api( 'context', {
+			method: 'POST',
+			data: {
+				user: serializeFields( { ...savedFields, [ editing ]: draft } ),
+			},
+		} )
 			.then( ( res ) => {
-				setUser( res.user || '' );
-				setSavedUser( res.user || '' );
-				toast.success( __( 'Instructions saved.', 'saddle' ) );
+				setSavedFields( parseFields( res.user ) );
+				setEditing( null );
+				toast.success( __( 'Saved.', 'saddle' ) );
+				refreshContext();
 			} )
 			.catch( ( e ) => toast.error( e.message ) )
 			.finally( () => setSaving( false ) );
 	};
 
+	// The page's shape while it loads, not a lone spinner (P12).
 	if ( loading ) {
-		return <Spinner />;
+		return (
+			<div className="saddle-skeleton" aria-busy="true">
+				<Skeleton height={ 15 } width={ 120 } />
+				<RowList loading loadingRows={ FIELDS.length } />
+			</div>
+		);
 	}
 
-	const dirty = user !== savedUser;
+	const systemRegion = {
+		role: 'region',
+		tabIndex: 0,
+		'aria-label': __( 'What your AI is told', 'saddle' ),
+	};
 
 	return (
-		<div className="saddle-guide">
+		<div className="saddle-guide saddle-context">
 			{ loadError && <Notice tone="danger">{ loadError }</Notice> }
 
-			<PageHeader
-				title={ __( 'Guidance', 'saddle' ) }
-				description={ __(
-					'Every connected AI is told the same things about your site and follows the same instructions from you.',
-					'saddle'
-				) }
-			/>
-
-			{ /* Read-only, auto-generated — kept collapsed so it never crowds
-			     the page; the detail lives one click away. */ }
-			<Card className="saddle-guide__block">
-				<CardHeader
-					title={
-						<Heading
-							help={ __(
-								'Saddle writes this from your site and its active plugins and keeps it current. It’s shown for transparency — you don’t edit it here.',
-								'saddle'
-							) }
-						>
-							{ __( 'What your AI knows', 'saddle' ) }
-						</Heading>
-					}
-					actions={
-						<Badge>
-							{ __( 'Automatic · read-only', 'saddle' ) }
-						</Badge>
-					}
-				/>
-				<CardContent>
-					<Collapsible
-						className="saddle-guide__reveal"
-						trigger={ __( 'Show what your AI is told', 'saddle' ) }
-					>
-						{ showRaw ? (
-							<CodeBlock
-								className="saddle-guide__system"
-								code={ system }
-							/>
-						) : (
-							<div className="saddle-doc saddle-guide__system">
-								{ renderContext( system ) }
-							</div>
-						) }
-						<Button
-							variant="link"
-							className="saddle-guide__rawtoggle"
-							onClick={ () => setShowRaw( ( v ) => ! v ) }
-						>
-							{ showRaw
-								? __( 'Show readable view', 'saddle' )
-								: __( 'View exact text', 'saddle' ) }
-						</Button>
-					</Collapsible>
-				</CardContent>
-			</Card>
-
-			{ /* Editable owner instructions */ }
-			<Card className="saddle-guide__block">
-				<CardHeader
-					title={
-						<Heading
-							help={ __(
-								'Rules or preferences every connected AI follows — e.g. “Always save new posts as drafts,” or “Write in a warm, friendly tone.” Leave blank if you have none.',
-								'saddle'
-							) }
-						>
-							{ __( 'Your instructions', 'saddle' ) }
-						</Heading>
-					}
-				/>
-				<CardContent>
-					<Textarea
-						aria-label={ __( 'Your instructions', 'saddle' ) }
-						value={ user }
-						onChange={ ( e ) => setUser( e.target.value ) }
-						rows={ 6 }
-						placeholder={ __(
-							'e.g. Always save new posts as drafts for me to review.',
-							'saddle'
-						) }
-					/>
-					<div className="saddle-guide__actions">
-						<Button
-							variant="primary"
-							onClick={ save }
-							loading={ saving }
-							disabled={ saving || ! dirty }
-						>
-							{ __( 'Save instructions', 'saddle' ) }
-						</Button>
-					</div>
-				</CardContent>
-			</Card>
+			<section className="saddle-section">
+				<SectionHeader title={ __( 'About your site', 'saddle' ) } />
+				<RowList>
+					{ FIELDS.map( ( field ) => (
+						<ContextField
+							key={ field.key }
+							field={ field }
+							saved={ savedFields[ field.key ] }
+							open={ editing === field.key }
+							draft={ draft }
+							saving={ saving }
+							onOpen={ () => openField( field.key ) }
+							onChange={ setDraft }
+							onSave={ save }
+							onCancel={ () => setEditing( null ) }
+						/>
+					) ) }
+				</RowList>
+			</section>
 
 			{ /* Skills — named playbooks agents load on demand */ }
-			<Card className="saddle-guide__block">
-				<CardHeader
-					title={
-						<Heading
-							help={ __(
-								'Playbook files (.md) that teach your AI specific jobs on this site — “how we publish a post”, “our SEO checklist.” Every connected AI sees the list and reads one when a task matches. Only you can add them, and a skill can never grant more access than the level you chose.',
-								'saddle'
-							) }
-						>
-							{ __( 'Skills', 'saddle' ) }
-						</Heading>
-					}
+			<section className="saddle-section">
+				<SectionHeader
+					title={ __( 'Skills', 'saddle' ) }
+					help={ __(
+						'Playbook files (.md) that teach your AI a job on this site, such as “how we publish a post” or “our SEO checklist”. Every connected app sees the list and reads a skill when a task matches. Only you can add skills, and a skill never gives an app more access than you set.',
+						'saddle'
+					) }
 					actions={
 						<Button
 							variant="secondary"
@@ -321,7 +424,7 @@ export default function Guidance() {
 						</Button>
 					}
 				/>
-				<CardContent>
+				<div>
 					<input
 						ref={ fileInput }
 						type="file"
@@ -333,12 +436,20 @@ export default function Guidance() {
 						} }
 					/>
 					{ skills.length > 0 ? (
-						<RowList className="saddle-rows">
+						<RowList>
 							{ skills.map( ( skill ) => (
 								<Row
 									key={ skill.name }
+									className="saddle-skill-row"
 									title={ skill.name }
-									description={ skill.description }
+									description={
+										<span
+											className="saddle-skill-row__desc"
+											title={ skill.description }
+										>
+											{ skill.description }
+										</span>
+									}
 									actions={
 										<>
 											{ /* A bundled skill is provided by a
@@ -349,7 +460,7 @@ export default function Guidance() {
 											{ skill.builtin ? (
 												<Badge>
 													{ __(
-														'Bundled',
+														'Built in',
 														'saddle'
 													) }
 												</Badge>
@@ -371,50 +482,163 @@ export default function Guidance() {
 											) }
 											<Button
 												variant="link"
+												size="sm"
 												onClick={ () =>
-													setDrawerSkill( skill )
+													openSkill( skill )
 												}
 											>
 												{ __( 'View', 'saddle' ) }
 											</Button>
-											{ ! skill.builtin && (
-												<Button
-													variant="link"
-													className="saddle-link-danger"
-													onClick={ () =>
-														removeSkill( skill )
-													}
-												>
-													{ __( 'Delete', 'saddle' ) }
-												</Button>
-											) }
 										</>
 									}
 								/>
 							) ) }
 						</RowList>
 					) : (
-						<p className="saddle-card__empty">
-							{ __(
-								'No skills yet. Add a .md playbook to teach your AI a repeatable job.',
-								'saddle'
-							) }
-						</p>
+						<RowList>
+							<Row
+								title={
+									<span className="saddle-apps__empty">
+										{ __( 'No skills yet.', 'saddle' ) }
+									</span>
+								}
+							/>
+						</RowList>
 					) }
-				</CardContent>
-			</Card>
+				</div>
+			</section>
+
+			<Memory />
+
+			{ /* Read-only, written by Saddle from the site itself — last, and
+			     collapsed, because the owner corrects the parts above and only
+			     reads this one. */ }
+			<section className="saddle-section">
+				<SectionHeader
+					title={ __( 'What apps see', 'saddle' ) }
+					help={ __(
+						'Saddle writes this from your site’s pages, design and plugins, and from what each app may do. It stays current on its own, and you can’t edit it here.',
+						'saddle'
+					) }
+				/>
+				<Collapsible
+					className="saddle-guide__reveal"
+					trigger={ __( 'Show what your AI is told', 'saddle' ) }
+				>
+					{ /* A box that scrolls: a keyboard reaches it as one
+					     named stop, so it scrolls with the arrow keys. The
+					     exact text wraps, so nothing inside scrolls sideways. */ }
+					{ showRaw ? (
+						<CodeBlock
+							className="saddle-guide__system"
+							code={ system }
+							wrap
+							{ ...systemRegion }
+						/>
+					) : (
+						<div
+							className="saddle-doc saddle-guide__system"
+							{ ...systemRegion }
+						>
+							{ renderContext( system ) }
+						</div>
+					) }
+					<Button
+						variant="link"
+						className="saddle-guide__rawtoggle"
+						onClick={ () => setShowRaw( ( v ) => ! v ) }
+					>
+						{ showRaw
+							? __( 'Show readable view', 'saddle' )
+							: __( 'View exact text', 'saddle' ) }
+					</Button>
+				</Collapsible>
+			</section>
 
 			{ /* One slide-over shows the full playbook for whichever skill the
 			     owner opened — keeps long bodies out of the list. */ }
 			<Drawer
 				open={ !! drawerSkill }
-				onOpenChange={ ( open ) => ! open && setDrawerSkill( null ) }
+				onOpenChange={ ( open ) => {
+					if ( ! open && ! skillSaving ) {
+						setDrawerSkill( null );
+						setSkillDraft( null );
+					}
+				} }
 				title={ drawerSkill?.name }
+				// Mounted while closed too; the kit wants a name either way.
+				aria-label={ drawerSkill ? undefined : __( 'Skill', 'saddle' ) }
 				description={ drawerSkill?.description }
 				size="lg"
 			>
-				{ drawerSkill && (
-					<CodeBlock code={ drawerSkill.body } copy={ false } />
+				{ drawerSkill && null !== skillDraft && (
+					<div className="saddle-guide__edit">
+						<Textarea
+							value={ skillDraft }
+							onChange={ ( e ) =>
+								setSkillDraft( e.target.value )
+							}
+							rows={ 18 }
+							aria-label={ __( 'Skill text', 'saddle' ) }
+							spellCheck={ false }
+						/>
+						<div className="saddle-guide__edit-actions">
+							<Button
+								variant="secondary"
+								size="sm"
+								onClick={ saveSkillText }
+								loading={ skillSaving }
+								disabled={
+									skillSaving ||
+									! skillDraft.trim() ||
+									skillDraft === drawerSkill.body
+								}
+							>
+								{ __( 'Save', 'saddle' ) }
+							</Button>
+							<Button
+								variant="ghost"
+								size="sm"
+								onClick={ () => setSkillDraft( null ) }
+								disabled={ skillSaving }
+							>
+								{ __( 'Cancel', 'saddle' ) }
+							</Button>
+						</div>
+					</div>
+				) }
+				{ drawerSkill && null === skillDraft && (
+					<>
+						{ /* Wrapped: a line wider than the drawer would
+						     scroll sideways where no keyboard can reach. */ }
+						<CodeBlock
+							code={ drawerSkill.body }
+							copy={ false }
+							wrap
+						/>
+						{ /* A built-in skill comes with a plugin and is not
+						     stored, so it has no edit or delete. */ }
+						{ ! drawerSkill.builtin && (
+							<div className="saddle-guide__skill-actions">
+								<Button
+									variant="secondary"
+									size="sm"
+									onClick={ () =>
+										setSkillDraft( drawerSkill.body || '' )
+									}
+								>
+									{ __( 'Edit', 'saddle' ) }
+								</Button>
+								<Button
+									variant="link"
+									className="saddle-link-danger saddle-guide__delete"
+									onClick={ () => removeSkill( drawerSkill ) }
+								>
+									{ __( 'Delete this skill', 'saddle' ) }
+								</Button>
+							</div>
+						) }
+					</>
 				) }
 			</Drawer>
 		</div>

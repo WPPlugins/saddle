@@ -20,6 +20,13 @@ class Saddle_Log {
 	const CPT = 'saddle_log';
 
 	/**
+	 * Entry types that record an attempt, not a change: a refusal, or a write
+	 * answered in rehearsal mode. They share the smaller retention cap and
+	 * never appear as changes, to the owner or to the agent.
+	 */
+	const NOT_CHANGES = array( 'denied', 'rehearsed' );
+
+	/**
 	 * Register the log CPT. Hidden from every UI and export.
 	 */
 	public static function register_cpt() {
@@ -51,7 +58,9 @@ class Saddle_Log {
 	 *     @type string $action  Short action key, e.g. 'create-post', 'delete-post'.
 	 *     @type string $summary Human-readable one-line description.
 	 *     @type string $target  Target identifier (e.g. post id). Optional.
-	 *     @type string $type    'executed' (a mutation that happened) or 'denied'
+	 *     @type string $type    'executed' (a mutation that happened), 'rehearsed'
+	 *                           (a write answered in rehearsal mode, nothing
+	 *                           saved) or 'denied'
 	 *                           (an attempt that was refused). Default 'executed'.
 	 * }
 	 */
@@ -59,7 +68,7 @@ class Saddle_Log {
 		$summary = isset( $args['summary'] ) ? (string) $args['summary'] : '';
 		$action  = isset( $args['action'] ) ? (string) $args['action'] : '';
 		$target  = isset( $args['target'] ) ? (string) $args['target'] : '';
-		$type    = ( isset( $args['type'] ) && 'denied' === $args['type'] ) ? 'denied' : 'executed';
+		$type    = ( isset( $args['type'] ) && in_array( $args['type'], self::NOT_CHANGES, true ) ) ? $args['type'] : 'executed';
 
 		if ( '' === $summary && '' === $action ) {
 			return;
@@ -82,6 +91,29 @@ class Saddle_Log {
 		update_post_meta( $post_id, '_saddle_action', $action );
 		update_post_meta( $post_id, '_saddle_target', $target );
 		update_post_meta( $post_id, '_saddle_type', $type );
+
+		// Which app it was, by the name the owner knows it by, so the activity
+		// log says "via Claude Code" rather than the WordPress user every
+		// connection shares. Stored, not looked up later, so the entry keeps
+		// the name after the key is revoked.
+		$connection = class_exists( 'Saddle_Access' ) ? Saddle_Access::current_connection() : '';
+		if ( '' !== $connection ) {
+			update_post_meta( $post_id, '_saddle_connection', $connection );
+			$app = Saddle_Connections::label( $connection, get_current_user_id() );
+			if ( '' !== $app ) {
+				update_post_meta( $post_id, '_saddle_app', $app );
+			}
+		}
+
+		// What this change replaced, so saddle/undo-changes can put it back.
+		// Only an executed change carries a journal; a denial changed nothing.
+		$journal = 'executed' === $type && class_exists( 'Saddle_Journal' ) ? Saddle_Journal::take() : null;
+		if ( $journal ) {
+			$json = wp_json_encode( $journal );
+			if ( $json ) {
+				update_post_meta( $post_id, Saddle_Journal::META, wp_slash( $json ) );
+			}
+		}
 	}
 
 	/**
@@ -108,12 +140,19 @@ class Saddle_Log {
 	 *
 	 * @param int    $per_page Entries per page (1–100).
 	 * @param int    $page     Page number.
-	 * @param string $type     Optional filter: 'executed' | 'denied' | '' (all).
+	 * @param string $type     Optional filter: 'executed' | 'denied' | 'rehearsed' | '' (all).
+	 * @param int    $since    Optional Unix timestamp (UTC): only entries at or
+	 *                         after it. 0 means no limit. Home's "This week"
+	 *                         reads `total` with it, so the count is exact.
+	 * @param string $by       Optional: 'app' keeps only entries an app made,
+	 *                         leaving out the owner's own steps (approvals,
+	 *                         rejections, new roles).
 	 * @return array{entries:array[],total:int,total_pages:int,page:int}
 	 */
-	public static function query( $per_page = 20, $page = 1, $type = '' ) {
+	public static function query( $per_page = 20, $page = 1, $type = '', $since = 0, $by = '' ) {
 		$per_page = max( 1, min( 100, (int) $per_page ) );
 		$page     = max( 1, (int) $page );
+		$since    = max( 0, (int) $since );
 
 		$args = array(
 			'post_type'      => self::CPT,
@@ -124,13 +163,26 @@ class Saddle_Log {
 			'order'          => 'DESC',
 		);
 
+		// The stored GMT date against a UTC "Y-m-d H:i:s" string, which
+		// WP_Date_Query passes through unchanged (a bare timestamp would be
+		// shifted into the site's timezone).
+		if ( $since > 0 ) {
+			$args['date_query'] = array(
+				array(
+					'column'    => 'post_date_gmt',
+					'after'     => gmdate( 'Y-m-d H:i:s', $since ),
+					'inclusive' => true,
+				),
+			);
+		}
+
 		// Optional type filter. Entries predating the type meta are executed
 		// mutations, so "executed" must also match rows with no meta at all.
-		if ( 'denied' === $type ) {
+		if ( in_array( $type, self::NOT_CHANGES, true ) ) {
 			$args['meta_query'] = array( // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_query -- Bounded private CPT (GC'd at 1000 rows).
 				array(
 					'key'   => '_saddle_type',
-					'value' => 'denied',
+					'value' => $type,
 				),
 			);
 		} elseif ( 'executed' === $type ) {
@@ -142,10 +194,25 @@ class Saddle_Log {
 				),
 				array(
 					'key'     => '_saddle_type',
-					'value'   => 'denied',
-					'compare' => '!=',
+					'value'   => self::NOT_CHANGES,
+					'compare' => 'NOT IN',
 				),
 			);
+		}
+
+		if ( 'app' === $by ) {
+			$made_by_app        = array(
+				'key'     => '_saddle_app',
+				'value'   => '',
+				'compare' => '!=',
+			);
+			$args['meta_query'] = isset( $args['meta_query'] ) // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_query -- Bounded private CPT (GC'd at 1000 rows).
+				? array(
+					'relation' => 'AND',
+					$args['meta_query'],
+					$made_by_app,
+				)
+				: array( $made_by_app );
 		}
 
 		$q = new WP_Query( $args );
@@ -155,13 +222,18 @@ class Saddle_Log {
 			$user      = $post->post_author ? get_userdata( $post->post_author ) : null;
 			$type      = (string) get_post_meta( $post->ID, '_saddle_type', true );
 			$entries[] = array(
-				'date'    => $post->post_date_gmt,
-				'action'  => (string) get_post_meta( $post->ID, '_saddle_action', true ),
-				'target'  => (string) get_post_meta( $post->ID, '_saddle_target', true ),
-				'summary' => $post->post_title,
-				'user'    => $user ? $user->user_login : '',
+				'id'        => (int) $post->ID,
+				// Whether the owner's Undo can offer this entry (Activity feed).
+				'undo'      => ! in_array( $type, self::NOT_CHANGES, true ) && class_exists( 'Saddle_Undo' ) ? Saddle_Undo::availability( $post->ID ) : '',
+				'date'      => $post->post_date_gmt,
+				'action'    => (string) get_post_meta( $post->ID, '_saddle_action', true ),
+				'target'    => (string) get_post_meta( $post->ID, '_saddle_target', true ),
+				'summary'   => $post->post_title,
+				'user'      => $user ? $user->user_login : '',
+				'user_name' => $user ? $user->display_name : '',
+				'app'       => (string) get_post_meta( $post->ID, '_saddle_app', true ),
 				// Entries predating the type field are executed mutations.
-				'type'    => ( 'denied' === $type ) ? 'denied' : 'executed',
+				'type'      => in_array( $type, self::NOT_CHANGES, true ) ? $type : 'executed',
 			);
 		}
 
@@ -186,7 +258,7 @@ class Saddle_Log {
 	 *
 	 * @param int $limit Maximum entries (1–50).
 	 * @param int $days  Recency window in days.
-	 * @return array[] Entries: date, action, target, summary. Newest first.
+	 * @return array[] Entries: id, date, action, target, summary, undo. Newest first.
 	 */
 	public static function recent_executed( $limit = 15, $days = 30 ) {
 		$limit = max( 1, min( 50, (int) $limit ) );
@@ -209,8 +281,8 @@ class Saddle_Log {
 					),
 					array(
 						'key'     => '_saddle_type',
-						'value'   => 'denied',
-						'compare' => '!=',
+						'value'   => self::NOT_CHANGES,
+						'compare' => 'NOT IN',
 					),
 				),
 				'no_found_rows'  => true,
@@ -222,10 +294,12 @@ class Saddle_Log {
 		foreach ( $q->posts as $post ) {
 			$target    = (string) get_post_meta( $post->ID, '_saddle_target', true );
 			$entries[] = array(
+				'id'      => $post->ID,
 				'date'    => $post->post_date_gmt,
 				'action'  => (string) get_post_meta( $post->ID, '_saddle_action', true ),
 				'target'  => $target,
 				'summary' => $post->post_title,
+				'undo'    => class_exists( 'Saddle_Undo' ) ? Saddle_Undo::availability( $post->ID ) : 'not-recorded',
 			);
 			if ( is_numeric( $target ) ) {
 				$targets[ (int) $target ] = true;
@@ -271,7 +345,7 @@ class Saddle_Log {
 	 * @param array $entry One entry assembled by recent_executed().
 	 * @return bool
 	 */
-	private static function entry_is_visible( array $entry ) {
+	public static function entry_is_visible( array $entry ) {
 		$target = isset( $entry['target'] ) ? $entry['target'] : '';
 		if ( ! is_numeric( $target ) ) {
 			return true;
@@ -314,7 +388,8 @@ class Saddle_Log {
 	 * Delete one bucket's entries beyond its cap, oldest first.
 	 *
 	 * @param int  $max    Entries to retain; below 1 the bucket is left alone.
-	 * @param bool $denied True to trim denial entries, false for executed ones.
+	 * @param bool $denied True to trim attempts (denied and rehearsed entries),
+	 *                     false for executed ones.
 	 */
 	private static function trim( $max, $denied ) {
 		if ( $max < 1 ) {
@@ -334,8 +409,9 @@ class Saddle_Log {
 				'meta_query'     => $denied // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_query -- Bounded private CPT; the type filter is the point of the split caps.
 					? array(
 						array(
-							'key'   => '_saddle_type',
-							'value' => 'denied',
+							'key'     => '_saddle_type',
+							'value'   => self::NOT_CHANGES,
+							'compare' => 'IN',
 						),
 					)
 					: array(
@@ -346,8 +422,8 @@ class Saddle_Log {
 						),
 						array(
 							'key'     => '_saddle_type',
-							'value'   => 'denied',
-							'compare' => '!=',
+							'value'   => self::NOT_CHANGES,
+							'compare' => 'NOT IN',
 						),
 					),
 			)

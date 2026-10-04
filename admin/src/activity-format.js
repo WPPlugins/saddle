@@ -4,7 +4,8 @@
  * they share one set of pure helpers here — same timestamp parsing, same
  * labels — instead of each re-deriving (and drifting on) them. No JSX.
  */
-import { __ } from '@wordpress/i18n';
+import { __, sprintf } from '@wordpress/i18n';
+import { bareToolName } from './onboarding-logic';
 
 const WHEN_FMT = new Intl.DateTimeFormat( undefined, {
 	dateStyle: 'medium',
@@ -128,7 +129,69 @@ export const shortLabel = ( entry ) => {
 		const at = entry.target ? ` #${ entry.target }` : '';
 		return `${ VERBS[ m[ 1 ] ] } ${ m[ 2 ] }${ at }`;
 	}
-	return entry.summary || entry.action || '—';
+	return entry.summary || entry.action || '';
+};
+
+const TIER_NAMES = {
+	read: __( 'Read only', 'saddle' ),
+	write: __( 'Edit content', 'saddle' ),
+	admin: __( 'Manage the site', 'saddle' ),
+};
+
+/**
+ * An entry's action in words the owner knows: the tool's own label ("Update
+ * module settings"), not its name. A blocked call says why when it was the
+ * access level: "Blocked · Update module settings · needs Admin".
+ *
+ * @param {Object}   entry Audit-log entry.
+ * @param {Object[]} caps  The capabilities list (`GET /capabilities`).
+ * @return {string} Label.
+ */
+export const actionLabel = ( entry, caps ) => {
+	const short = bareToolName(
+		String( entry.action || '' ).replace( /^denied-/, '' )
+	);
+	const cap = ( Array.isArray( caps ) ? caps : [] ).find(
+		( c ) => c.short === short
+	);
+	let name = cap && cap.label ? cap.label : '';
+	const called = 'denied' === entry.type || 'rehearsed' === entry.type;
+	// Not a tool Saddle knows (an event such as "oauth-authorized"): its
+	// stored summary already says it in words.
+	if ( ! name && ! called && entry.summary ) {
+		return entry.summary;
+	}
+	if ( ! name && short ) {
+		const plain = short.replace( /[-_]+/g, ' ' );
+		name = plain.charAt( 0 ).toUpperCase() + plain.slice( 1 );
+	}
+	if ( ! name ) {
+		return entry.summary || '';
+	}
+
+	if ( entry.type === 'denied' ) {
+		const need = 'tier' === entry.target && cap && TIER_NAMES[ cap.tier ];
+		return need
+			? sprintf(
+					/* translators: 1: a tool's name, 2: the access level it needs. */
+					__( 'Blocked · %1$s · needs %2$s', 'saddle' ),
+					name,
+					need
+			  )
+			: sprintf(
+					/* translators: %s: a tool's name. */
+					__( 'Blocked · %s', 'saddle' ),
+					name
+			  );
+	}
+	if ( entry.type === 'rehearsed' ) {
+		return sprintf(
+			/* translators: %s: a tool's name. */
+			__( 'Rehearsed · %s', 'saddle' ),
+			name
+		);
+	}
+	return name;
 };
 
 /**
@@ -151,4 +214,150 @@ export const groupByDay = ( entries ) => {
 		}
 	} );
 	return groups;
+};
+
+/**
+ * The line a feed row shows: a blocked or rehearsed call as the tool's own
+ * name ("Blocked · Update option · needs Manage the site"), anything else as
+ * the summary the log stored.
+ *
+ * @param {Object}   entry Audit-log entry.
+ * @param {Object[]} caps  The capabilities list.
+ * @return {string} Text.
+ */
+export const rowText = ( entry, caps ) =>
+	'denied' === entry.type || 'rehearsed' === entry.type
+		? actionLabel( entry, caps )
+		: String( entry.summary || '' );
+
+/**
+ * A row's tooltip: the whole line, which the row may cut short, and who
+ * made it on the next line.
+ *
+ * @param {string} text The row's line.
+ * @param {string} who  From madeBy(), or ''.
+ * @return {string|undefined} The tooltip, or undefined when both are empty.
+ */
+export const rowTitle = ( text, who ) =>
+	[ text, who ].filter( Boolean ).join( '\n' ) || undefined;
+
+/**
+ * Whether the owner can undo an entry from the feed: a change that ran,
+ * with something recorded to put back. Reads the entry's log `id` and its
+ * `undo` state ('available', 'undone' or 'not-recorded') from GET /audit-log.
+ *
+ * @param {Object} entry Audit-log entry.
+ * @return {boolean} True when Undo applies.
+ */
+export const canUndo = ( entry ) =>
+	!! entry &&
+	'executed' === ( entry.type || 'executed' ) &&
+	'available' === entry.undo &&
+	Number.isInteger( entry.id ) &&
+	entry.id > 0;
+
+/**
+ * Whether an entry was undone already.
+ *
+ * @param {Object} entry Audit-log entry.
+ * @return {boolean} True when it was.
+ */
+export const wasUndone = ( entry ) => !! entry && 'undone' === entry.undo;
+
+/**
+ * What an undo preview (POST /undo without a token) says about one entry:
+ * what comes back, or why nothing can.
+ *
+ * @param {Object} res The preview.
+ * @param {number} id  The entry's log id.
+ * @return {{ready: boolean, steps: string[], reasons: string[], token: string}} The plan.
+ */
+export const undoPlan = ( res, id ) => {
+	const entries = res && Array.isArray( res.entries ) ? res.entries : [];
+	const report = entries.find( ( e ) => e && e.id === id );
+	if ( ! report ) {
+		return {
+			ready: false,
+			steps: [],
+			reasons: [
+				__( 'This change is no longer in the activity log.', 'saddle' ),
+			],
+			token: '',
+		};
+	}
+	const token = res && res.confirm_token ? String( res.confirm_token ) : '';
+	if ( 'ready' === report.status && token ) {
+		return {
+			ready: true,
+			steps: Array.isArray( report.steps ) ? report.steps : [],
+			reasons: [],
+			token,
+		};
+	}
+	const reasons = Array.isArray( report.reasons ) ? report.reasons : [];
+	return {
+		ready: false,
+		steps: [],
+		reasons: reasons.length
+			? reasons
+			: [
+					__(
+						'Nothing was recorded to undo for this change.',
+						'saddle'
+					),
+			  ],
+		token: '',
+	};
+};
+
+/**
+ * What a confirmed undo (POST /undo with the token) did: done, or the
+ * reason it stopped.
+ *
+ * @param {Object} res The answer.
+ * @return {{done: boolean, message: string}} The outcome.
+ */
+export const undoOutcome = ( res ) => {
+	if ( res && res.undone > 0 ) {
+		return { done: true, message: __( 'Change undone.', 'saddle' ) };
+	}
+	const report = ( ( res && res.entries ) || [] ).find(
+		( e ) => e && Array.isArray( e.reasons ) && e.reasons.length
+	);
+	return {
+		done: false,
+		message: report
+			? report.reasons[ 0 ]
+			: __( 'Nothing was undone. Try again.', 'saddle' ),
+	};
+};
+
+/**
+ * Who made an entry, in words: "via Claude Code" for an app; "by you" for
+ * the person looking, who acted in wp-admin (an approval, a new role); "by
+ * Jane" for another WordPress user, by display name when the log has it.
+ *
+ * @param {Object} entry Audit-log entry.
+ * @param {string} me    The login of the person looking (saddleData.user).
+ * @return {string} The line, or '' when the entry names no one.
+ */
+export const madeBy = ( entry, me = '' ) => {
+	if ( entry && entry.app ) {
+		return sprintf(
+			/* translators: %s: the app that made the change, such as "Claude Code". */
+			__( 'via %s', 'saddle' ),
+			entry.app
+		);
+	}
+	if ( ! entry || ! entry.user ) {
+		return '';
+	}
+	if ( me && entry.user === me ) {
+		return __( 'by you', 'saddle' );
+	}
+	return sprintf(
+		/* translators: %s: the name of the person who made the change. */
+		__( 'by %s', 'saddle' ),
+		entry.user_name || entry.user
+	);
 };

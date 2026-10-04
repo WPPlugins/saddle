@@ -37,6 +37,18 @@ class Saddle_Approval {
 	 */
 	const GC_HOOK = 'saddle_gc_tokens';
 
+	const META_CONNECTION = '_saddle_connection';
+	const META_APP        = '_saddle_app';
+	const META_SUMMARY    = '_saddle_summary';
+	const META_PREVIEW    = '_saddle_preview';
+	const META_DECISION   = '_saddle_decision';
+	const META_DECIDED_BY = '_saddle_decided_by';
+	const META_DECIDED_AT = '_saddle_decided_at';
+	const META_TIER       = '_saddle_tier';
+
+	const DECISION_APPROVED = 'approved';
+	const DECISION_REJECTED = 'rejected';
+
 	/**
 	 * Register the token-storage CPT. Hidden from every UI and export.
 	 */
@@ -81,7 +93,23 @@ class Saddle_Approval {
 	 *                             stays clean.
 	 *     @type string   $summary One-line plain-language description of the
 	 *                             effect, shown in the preview.
+	 *     @type string|callable $done Optional. What the confirmed call did,
+	 *                             in the past tense ("Moved post #5 to the
+	 *                             trash."). The activity log records it
+	 *                             instead of the summary once the change has
+	 *                             run. A callable receives the executor's
+	 *                             result and returns the line, for a result
+	 *                             that can differ from the preview (the item
+	 *                             was already in that state). Without it, or
+	 *                             when it returns '', the log keeps the
+	 *                             summary, so callers that predate it work
+	 *                             unchanged.
 	 *     @type array    $preview Structured detail of what will change.
+	 *     @type string   $tool    Optional. The tool (ability short name) whose
+	 *                             call this is, when `action` is not its name.
+	 *                             Its access level is kept with the request, so
+	 *                             Needs your OK can leave out a request the app
+	 *                             can no longer run. Defaults to `action`.
 	 *     @type array    $input   The ability's input (read for `confirm_token`).
 	 *     @type callable $execute Zero-arg callable that performs the mutation
 	 *                             and returns the result (or WP_Error).
@@ -106,7 +134,7 @@ class Saddle_Approval {
 		// both the action AND the specific target, so a token previewed for one
 		// item cannot be replayed to act on a different item.
 		if ( '' !== $token ) {
-			$ok = self::consume_token( $token, $action, $target, $bind );
+			$ok = self::consume_token( $token, $action, $target, $bind, self::current_connection() );
 			if ( is_wp_error( $ok ) ) {
 				return $ok;
 			}
@@ -121,10 +149,13 @@ class Saddle_Approval {
 				if ( is_wp_error( $result ) ) {
 					$summary = sprintf(
 						/* translators: 1: original summary, 2: error message. */
-						__( '%1$s — FAILED after confirmation: %2$s', 'saddle' ),
-						$summary,
+						__( '%1$s. Failed after confirmation: %2$s', 'saddle' ),
+						rtrim( $summary, '. ' ),
 						$result->get_error_message()
 					);
+				} else {
+					$done    = self::done_line( isset( $args['done'] ) ? $args['done'] : null, $result );
+					$summary = '' !== $done ? $done : $summary;
 				}
 				Saddle_Log::record(
 					array(
@@ -139,7 +170,16 @@ class Saddle_Approval {
 		}
 
 		// Dry-run path: issue a token, return a preview, mutate nothing.
-		$new_token = self::issue_token( $action, $target, $bind );
+		$new_token = self::issue_token(
+			$action,
+			$target,
+			$bind,
+			array(
+				'summary' => isset( $args['summary'] ) ? (string) $args['summary'] : '',
+				'preview' => isset( $args['preview'] ) ? $args['preview'] : null,
+				'tier'    => self::needed_tier( isset( $args['tool'] ) ? (string) $args['tool'] : $action ),
+			)
+		);
 		if ( is_wp_error( $new_token ) ) {
 			return $new_token;
 		}
@@ -151,7 +191,7 @@ class Saddle_Approval {
 			'action'                => $action,
 			'summary'               => isset( $args['summary'] ) ? (string) $args['summary'] : '',
 			'preview'               => isset( $args['preview'] ) ? $args['preview'] : null,
-			'instructions'          => __( 'This is a preview — nothing has changed. To proceed, call this tool again with the same arguments plus "confirm_token" set to the value above. The token is single-use and expires in 15 minutes.', 'saddle' ),
+			'instructions'          => __( 'This is a preview — nothing has changed. To proceed, call this tool again with the same arguments plus "confirm_token" set to the value above. The token is single-use and expires in 15 minutes. The owner can also approve this on their Saddle Home page.', 'saddle' ),
 		);
 	}
 
@@ -163,9 +203,12 @@ class Saddle_Approval {
 	 * @param string $target Target identifier the token is bound to (e.g. post id).
 	 * @param string $bind   Confirmation-relevant parameter bound to the token
 	 *                       (e.g. permanent-vs-trash); '' when the action has none.
+	 * @param array  $detail Optional. `summary` and `preview`, kept so the owner
+	 *                       can decide on the Dashboard, and `tier`, the access
+	 *                       level the tool needs.
 	 * @return string|WP_Error 32-char hex token, or WP_Error on failure.
 	 */
-	private static function issue_token( $action, $target = '', $bind = '' ) {
+	private static function issue_token( $action, $target = '', $bind = '', array $detail = array() ) {
 		try {
 			$token = bin2hex( random_bytes( 16 ) );
 		} catch ( \Exception $e ) {
@@ -204,7 +247,56 @@ class Saddle_Approval {
 		update_post_meta( $post_id, '_saddle_user', get_current_user_id() );
 		update_post_meta( $post_id, '_saddle_expires', time() + self::TOKEN_TTL );
 
+		// Which app asked. A preview is the asking app's own: another key of
+		// the same user cannot confirm it, and a browser session ('') cannot
+		// confirm an app's.
+		$connection = self::current_connection();
+		update_post_meta( $post_id, self::META_CONNECTION, $connection );
+
+		// What the owner needs to decide on the Dashboard ("Needs your OK").
+		// Post meta on the token post, so it goes with the token: same expiry,
+		// same clean-up, no table and no autoloaded option.
+		update_post_meta( $post_id, self::META_APP, self::app_name( $connection ) );
+		update_post_meta( $post_id, self::META_SUMMARY, isset( $detail['summary'] ) ? (string) $detail['summary'] : '' );
+		$preview = wp_json_encode( isset( $detail['preview'] ) ? $detail['preview'] : null );
+		update_post_meta( $post_id, self::META_PREVIEW, wp_slash( false === $preview ? 'null' : $preview ) );
+		update_post_meta( $post_id, self::META_DECISION, '' );
+		update_post_meta( $post_id, self::META_TIER, isset( $detail['tier'] ) ? (string) $detail['tier'] : '' );
+
 		return $token;
+	}
+
+	/**
+	 * The access level a tool needs, as its permission callback enforces it.
+	 * Gate actions are mostly the tool's own name; the older ones use
+	 * underscores ("delete_post" for delete-post).
+	 *
+	 * @param string $tool Tool short name or gate action.
+	 * @return string Tier name, or '' when no tool by that name is registered.
+	 */
+	private static function needed_tier( $tool ) {
+		$tier = Saddle_Capabilities::required_level( $tool );
+
+		return '' !== $tier ? $tier : Saddle_Capabilities::required_level( str_replace( '_', '-', $tool ) );
+	}
+
+	/**
+	 * Whether the app behind a waiting request has lost the access level its
+	 * tool needs since it asked. Its confirm would be refused before the gate,
+	 * so approving the request cannot help. A request whose level is unknown
+	 * is never treated as out of reach.
+	 *
+	 * @param int $id Token post id.
+	 * @return bool
+	 */
+	private static function out_of_reach( $id ) {
+		$tier = (string) get_post_meta( $id, self::META_TIER, true );
+		if ( '' === $tier || ! class_exists( 'Saddle_Access' ) ) {
+			return false;
+		}
+		$role = Saddle_Access::role_for( (string) get_post_meta( $id, self::META_CONNECTION, true ) );
+
+		return Saddle_Capabilities::rank( $role ) < Saddle_Capabilities::rank( $tier );
 	}
 
 	/**
@@ -221,18 +313,43 @@ class Saddle_Approval {
 	}
 
 	/**
-	 * Validate and consume a token. Single-use: the token record is deleted on
-	 * lookup regardless of outcome, so even a mismatched/expired token cannot be
-	 * retried. The consumer must be the same user the preview was issued to.
+	 * The past-tense log line for a confirmed call, from the gate's `done`.
 	 *
-	 * @param string $token  Candidate token.
-	 * @param string $action Action the token must be bound to.
-	 * @param string $target Target the token must be bound to (e.g. post id).
-	 * @param string $bind   Confirmation-relevant parameter the token must be
-	 *                       bound to (e.g. permanent-vs-trash); '' when none.
+	 * @param string|callable|null $done   A line, or a callable that builds one
+	 *                                     from the executor's result.
+	 * @param mixed                $result What the executor returned.
+	 * @return string '' when there is no line, so the caller keeps the summary.
+	 */
+	private static function done_line( $done, $result ) {
+		if ( is_callable( $done ) && ! is_string( $done ) ) {
+			$done = call_user_func( $done, $result );
+		}
+
+		return is_string( $done ) ? trim( $done ) : '';
+	}
+
+	/**
+	 * Validate and consume a token. The consumer must be the user and the app
+	 * the preview was issued to; a token presented by anyone else is refused
+	 * and left in place for its owner. Once its owner presents it, it is spent
+	 * whatever the outcome, so a mismatched or expired token cannot be
+	 * retried, and only one of several concurrent requests can spend it.
+	 *
+	 * @param string      $token  Candidate token.
+	 * @param string      $action Action the token must be bound to.
+	 * @param string      $target Target the token must be bound to (e.g. post id).
+	 * @param string      $bind   Confirmation-relevant parameter the token must be
+	 *                            bound to (e.g. permanent-vs-trash); '' when none.
+	 * @param string|null $connection Connection id the token must be bound to
+	 *                       (`key:<uuid>`, `oauth:<grant>`, or '' for a browser
+	 *                       session). Null reads the calling connection.
 	 * @return true|WP_Error
 	 */
-	public static function consume_token( $token, $action, $target = '', $bind = '' ) {
+	public static function consume_token( $token, $action, $target = '', $bind = '', $connection = null ) {
+		if ( null === $connection ) {
+			$connection = self::current_connection();
+		}
+
 		// WP_Query's `title` parameter is an exact match (since WP 4.4), which is
 		// the security property we need — a partial match would let a prefix of a
 		// valid token confirm an action. We match on the token's hash, since only
@@ -264,10 +381,15 @@ class Saddle_Approval {
 		$stored_bind   = (string) get_post_meta( $post_id, '_saddle_bind', true );
 		$stored_user   = (int) get_post_meta( $post_id, '_saddle_user', true );
 		$expires       = (int) get_post_meta( $post_id, '_saddle_expires', true );
+		$stored_conn   = (string) get_post_meta( $post_id, self::META_CONNECTION, true );
+		$decision      = (string) get_post_meta( $post_id, self::META_DECISION, true );
 
-		// Single-use: burn the token now, before any further branching.
-		wp_delete_post( $post_id, true );
-
+		// Whose token is it? Answered BEFORE the token is spent. A token
+		// presented by any user or app other than the one it was issued to can
+		// never run anything: both checks refuse it, on this call and on every
+		// later one. So it is left for its owner. Spending it here let one
+		// app's refused confirm destroy another app's pending preview, which
+		// then could no longer be confirmed or approved.
 		if ( get_current_user_id() !== $stored_user ) {
 			return new WP_Error(
 				'saddle_token_user_mismatch',
@@ -276,6 +398,32 @@ class Saddle_Approval {
 			);
 		}
 
+		// Bound to the app that asked, like it is to the item: two keys of one
+		// user must not confirm each other's previews.
+		if ( $stored_conn !== (string) $connection ) {
+			return new WP_Error(
+				'saddle_token_connection_mismatch',
+				__( 'This confirmation token was issued to a different app. Preview the action yourself, then confirm with the token it returns.', 'saddle' ),
+				array( 'status' => 403 )
+			);
+		}
+
+		// Spend it, and only go on if THIS request spent it. Two requests from
+		// the owning app can both find the token above. wp_delete_post()
+		// returns false unless its own DELETE removed the row, and the database
+		// lets exactly one DELETE of a row succeed. So of any number of
+		// concurrent confirms, one gets the token and the rest are refused here,
+		// before anything runs. The token stays single-use under a race.
+		if ( ! wp_delete_post( $post_id, true ) ) {
+			return new WP_Error(
+				'saddle_invalid_token',
+				__( 'Invalid or already-used confirmation token. Request a new preview to get a fresh token.', 'saddle' ),
+				array( 'status' => 403 )
+			);
+		}
+
+		// From here the token is spent whatever the outcome, so a mismatched,
+		// expired or refused token cannot be retried.
 		if ( $stored_action !== $action ) {
 			return new WP_Error(
 				'saddle_token_mismatch',
@@ -294,11 +442,13 @@ class Saddle_Approval {
 
 		// A token previewed for a reversible action (e.g. move to trash) must not
 		// be replayed to confirm an irreversible one (permanent delete). The
-		// recoverability-relevant parameter is part of the bound identity.
+		// recoverability-relevant parameter is part of the bound identity, and
+		// some tools also bind what they previewed (a page's content), so a
+		// mismatch can also mean the item changed since the preview.
 		if ( $stored_bind !== (string) $bind ) {
 			return new WP_Error(
 				'saddle_token_bind_mismatch',
-				__( 'This confirmation token was issued for a less destructive version of this action (for example, moving to trash rather than permanently deleting). Preview the exact action you intend, then confirm with the token it returns.', 'saddle' ),
+				__( 'This confirmation token no longer matches the request. Either the item changed since the preview, or this call asks for more than the preview showed (for example, a permanent delete after a preview of moving to trash). Preview the exact action again, then confirm with the token it returns.', 'saddle' ),
 				array( 'status' => 403 )
 			);
 		}
@@ -311,7 +461,96 @@ class Saddle_Approval {
 			);
 		}
 
+		// The owner's word on the Dashboard wins over the agent's confirm.
+		if ( self::DECISION_REJECTED === $decision ) {
+			return new WP_Error(
+				'saddle_rejected_by_owner',
+				__( 'The site owner said no to this change. Don’t retry it; ask them what they want instead.', 'saddle' ),
+				array( 'status' => 403 )
+			);
+		}
+
 		return true;
+	}
+
+	/**
+	 * The calling app's connection id, or '' for a browser session.
+	 *
+	 * @return string
+	 */
+	private static function current_connection() {
+		if ( ! class_exists( 'Saddle_Connections' ) ) {
+			return '';
+		}
+		$credential = Saddle_Connections::credential();
+
+		return ( is_array( $credential ) && isset( $credential['id'] ) ) ? (string) $credential['id'] : '';
+	}
+
+	/**
+	 * What to call the app behind a connection: its known name ("Claude"),
+	 * else what it calls itself, else the key's name.
+	 *
+	 * @param string $connection Connection id.
+	 * @return string
+	 */
+	private static function app_name( $connection ) {
+		if ( '' === $connection ) {
+			return __( 'Your browser', 'saddle' );
+		}
+
+		$records = class_exists( 'Saddle_Connections' ) ? Saddle_Connections::all() : array();
+		$record  = isset( $records[ $connection ] ) ? $records[ $connection ] : array();
+		$client  = isset( $record['client_name'] ) ? (string) $record['client_name'] : '';
+		$name    = '';
+
+		list( $kind, $ref ) = array_pad( explode( ':', $connection, 2 ), 2, '' );
+		if ( 'key' === $kind && class_exists( 'WP_Application_Passwords' ) ) {
+			$item = WP_Application_Passwords::get_user_application_password( get_current_user_id(), $ref );
+			if ( is_array( $item ) && isset( $item['name'] ) ) {
+				$name = (string) $item['name'];
+				if ( 0 === strpos( $name, Saddle_REST_Admin::CLIENT_PREFIX ) ) {
+					$name = trim( substr( $name, strlen( Saddle_REST_Admin::CLIENT_PREFIX ) ) );
+				}
+			}
+		} elseif ( 'oauth' === $kind && class_exists( 'Saddle_OAuth_Store' ) ) {
+			$grant = Saddle_OAuth_Store::get_grant( $ref );
+			if ( is_array( $grant ) && ! empty( $grant['client_name'] ) ) {
+				$name = (string) $grant['client_name'];
+			}
+		}
+
+		$app = class_exists( 'Saddle_Connection_Apps' ) ? Saddle_Connection_Apps::detect(
+			array(
+				'client_name' => $client,
+				'name'        => $name,
+			)
+		) : '';
+
+		$labels = array(
+			'claude-code' => 'Claude Code',
+			'gemini-cli'  => 'Gemini CLI',
+			'claude'      => 'Claude',
+			'chatgpt'     => 'ChatGPT',
+			'codex'       => 'Codex',
+			'cursor'      => 'Cursor',
+			'vscode'      => 'VS Code',
+			'windsurf'    => 'Windsurf',
+			'openclaw'    => 'OpenClaw',
+			'grok'        => 'Grok',
+		);
+
+		if ( '' !== $app && isset( $labels[ $app ] ) ) {
+			return $labels[ $app ];
+		}
+
+		foreach ( array( $name, $client ) as $fallback ) {
+			if ( '' !== $fallback ) {
+				return $fallback;
+			}
+		}
+
+		return __( 'An app', 'saddle' );
 	}
 
 	/**
@@ -340,5 +579,152 @@ class Saddle_Approval {
 		foreach ( $query->posts as $post_id ) {
 			wp_delete_post( (int) $post_id, true );
 		}
+	}
+
+	/**
+	 * The requests waiting on the owner: unexpired, undecided, newest first.
+	 * A request whose app no longer has the access level its tool needs is
+	 * left out: approving it could not make it run.
+	 *
+	 * @return array[] `id`, `app`, `connection`, `tool`, `target`, `summary`,
+	 *                 `preview`, `created_at`, `expires_at`.
+	 */
+	public static function pending() {
+		$query = new WP_Query(
+			array(
+				'post_type'      => self::CPT,
+				'post_status'    => 'publish',
+				'posts_per_page' => 50,
+				'orderby'        => 'ID',
+				'order'          => 'DESC',
+				'no_found_rows'  => true,
+				// phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_query -- A handful of live tokens in a private CPT; expiry is the filter.
+				'meta_query'     => array(
+					array(
+						'key'     => '_saddle_expires',
+						'value'   => time(),
+						'compare' => '>=',
+						'type'    => 'NUMERIC',
+					),
+					array(
+						'key'     => self::META_SUMMARY,
+						'compare' => 'EXISTS',
+					),
+				),
+			)
+		);
+
+		$rows = array();
+		foreach ( $query->posts as $post ) {
+			if ( '' !== (string) get_post_meta( $post->ID, self::META_DECISION, true ) || self::out_of_reach( $post->ID ) ) {
+				continue;
+			}
+			$expires = (int) get_post_meta( $post->ID, '_saddle_expires', true );
+			$preview = json_decode( (string) get_post_meta( $post->ID, self::META_PREVIEW, true ), true );
+			$rows[]  = array(
+				'id'         => (int) $post->ID,
+				'app'        => (string) get_post_meta( $post->ID, self::META_APP, true ),
+				'connection' => (string) get_post_meta( $post->ID, self::META_CONNECTION, true ),
+				'tool'       => (string) get_post_meta( $post->ID, '_saddle_action', true ),
+				'target'     => (string) get_post_meta( $post->ID, '_saddle_target', true ),
+				'summary'    => (string) get_post_meta( $post->ID, self::META_SUMMARY, true ),
+				'preview'    => $preview,
+				'created_at' => $expires - self::TOKEN_TTL,
+				'expires_at' => $expires,
+			);
+		}
+
+		return $rows;
+	}
+
+	/**
+	 * Record the owner's decision on a pending request.
+	 *
+	 * @param int    $id       Token post id.
+	 * @param string $decision `approve` or `reject`.
+	 * @return array|WP_Error `id` and `decision`.
+	 */
+	public static function decide( $id, $decision ) {
+		$id   = (int) $id;
+		$post = $id ? get_post( $id ) : null;
+
+		if ( ! $post || self::CPT !== $post->post_type || '' === (string) get_post_meta( $id, self::META_SUMMARY, true ) ) {
+			return new WP_Error( 'saddle_approval_not_found', __( 'That request is no longer waiting.', 'saddle' ), array( 'status' => 404 ) );
+		}
+		if ( time() > (int) get_post_meta( $id, '_saddle_expires', true ) ) {
+			return new WP_Error( 'saddle_approval_expired', __( 'That request has expired. Ask your AI to try again.', 'saddle' ), array( 'status' => 410 ) );
+		}
+		if ( '' !== (string) get_post_meta( $id, self::META_DECISION, true ) ) {
+			return new WP_Error( 'saddle_approval_decided', __( 'That request was already decided.', 'saddle' ), array( 'status' => 409 ) );
+		}
+
+		$approved = 'approve' === $decision;
+
+		if ( $approved && self::out_of_reach( $id ) ) {
+			$labels = class_exists( 'Saddle_Access' ) ? Saddle_Access::labels() : array();
+			$tier   = (string) get_post_meta( $id, self::META_TIER, true );
+			$role   = Saddle_Access::role_for( (string) get_post_meta( $id, self::META_CONNECTION, true ) );
+
+			return new WP_Error(
+				'saddle_approval_out_of_reach',
+				sprintf(
+					/* translators: 1: app name, 2: access level the request needs, such as Edit content, 3: the app's access level now. */
+					__( '%1$s can no longer do this. It needs %2$s access and now has %3$s. Approving would not help.', 'saddle' ),
+					(string) get_post_meta( $id, self::META_APP, true ),
+					isset( $labels[ $tier ] ) ? $labels[ $tier ] : $tier,
+					isset( $labels[ $role ] ) ? $labels[ $role ] : $role
+				),
+				array( 'status' => 409 )
+			);
+		}
+
+		update_post_meta( $id, self::META_DECISION, $approved ? self::DECISION_APPROVED : self::DECISION_REJECTED );
+		update_post_meta( $id, self::META_DECIDED_BY, get_current_user_id() );
+		update_post_meta( $id, self::META_DECIDED_AT, time() );
+
+		if ( class_exists( 'Saddle_Log' ) ) {
+			Saddle_Log::record(
+				array(
+					'action'  => $approved ? 'owner-approved' : 'owner-rejected',
+					'target'  => (string) get_post_meta( $id, '_saddle_target', true ),
+					'summary' => self::decision_line( $id, $approved ),
+				)
+			);
+		}
+
+		return array(
+			'id'       => $id,
+			'decision' => $decision,
+		);
+	}
+
+	/**
+	 * The owner's decision as the activity log says it: "You approved Claude
+	 * Code’s request: Publish post #18 …". The log is the owner's own record,
+	 * so it speaks to them, and it names the app that asked.
+	 *
+	 * @param int  $id       Token post id.
+	 * @param bool $approved Whether the owner approved.
+	 * @return string
+	 */
+	private static function decision_line( $id, $approved ) {
+		$asked = (string) get_post_meta( $id, self::META_SUMMARY, true );
+
+		// A request made with no app behind it came from a signed-in browser.
+		if ( '' === (string) get_post_meta( $id, self::META_CONNECTION, true ) ) {
+			return $approved
+				/* translators: %s: what was asked, such as "Publish post #18". */
+				? sprintf( __( 'You approved a request made in a browser: %s', 'saddle' ), $asked )
+				/* translators: %s: what was asked, such as "Publish post #18". */
+				: sprintf( __( 'You rejected a request made in a browser: %s', 'saddle' ), $asked );
+		}
+
+		$app = (string) get_post_meta( $id, self::META_APP, true );
+
+		return $approved
+			/* translators: 1: app name, such as Claude Code, 2: what it asked, such as "Publish post #18". */
+			? sprintf( __( 'You approved %1$s’s request: %2$s', 'saddle' ), $app, $asked )
+			/* translators: 1: app name, such as Claude Code, 2: what it asked, such as "Publish post #18". */
+			: sprintf( __( 'You rejected %1$s’s request: %2$s', 'saddle' ), $app, $asked );
 	}
 }

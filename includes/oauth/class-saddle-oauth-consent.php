@@ -115,24 +115,13 @@ class Saddle_OAuth_Consent {
 				'<code>' . esc_html( (string) $pending['client_id'] ) . '</code>'
 			);
 		} else {
-			esc_html_e( 'This app registered itself with your site. Saddle could not verify who it is — only connect it if you started this yourself, just now.', 'saddle' );
+			esc_html_e( 'This app registered itself with your site, and Saddle could not verify who it is. Connect it only if you started this yourself just now.', 'saddle' );
 		}
 		echo '</p>';
 
-		// The clamp, shown before the decision rather than discovered later as a
-		// string of refusals. The site tier always wins.
-		$site_tier  = Saddle_Capabilities::get_site_tier();
-		$asked_tier = Saddle_OAuth::scope_to_tier( (string) $pending['scope'] );
-		if ( Saddle_Capabilities::rank( $asked_tier ) > Saddle_Capabilities::rank( $site_tier ) ) {
-			$asked_tier = $site_tier;
-			echo '<p><strong>' . esc_html(
-				sprintf(
-					/* translators: %s: the site's current access level. */
-					__( 'This site is set to “%s”, so the app will only get that much no matter what it asked for.', 'saddle' ),
-					$site_tier
-				)
-			) . '</strong></p>';
-		}
+		// A new app starts read-only. The owner raises it here, per app; no
+		// site-wide level caps the choice any more.
+		$asked_tier = 'read';
 
 		echo '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '">';
 		wp_nonce_field( self::ACTION . '_' . $request_id );
@@ -140,14 +129,13 @@ class Saddle_OAuth_Consent {
 		echo '<input type="hidden" name="saddle_req" value="' . esc_attr( $request_id ) . '">';
 
 		// The choice is the owner's, not the app's. Most apps ask for a level;
-		// some — ChatGPT among them — ask for nothing at all and used to be pinned
-		// to read forever as a result. Either way this screen decides, and it can
-		// never offer more than the site's own level.
+		// some — ChatGPT among them — ask for nothing at all. Either way this
+		// screen decides, and read is the pre-selected answer.
 		echo '<h2>' . esc_html__( 'What it will be able to do', 'saddle' ) . '</h2>';
-		echo '<p>' . esc_html__( 'You choose. This is the most this app will ever be able to do, and you can change it later from Saddle → Connections.', 'saddle' ) . '</p>';
+		echo '<p>' . esc_html__( 'This is the most this app can do. You can change it later on Saddle → AI apps.', 'saddle' ) . '</p>';
 
 		echo '<ul style="list-style:none;margin:0 0 1.5em">';
-		foreach ( self::level_choices( $site_tier ) as $tier => $choice ) {
+		foreach ( self::level_choices() as $tier => $choice ) {
 			printf(
 				'<li style="margin-bottom:.75em"><label><input type="radio" name="saddle_level" value="%1$s"%2$s> <strong>%3$s</strong><br><span style="margin-left:1.9em">%4$s</span></label></li>',
 				esc_attr( $tier ),
@@ -166,7 +154,7 @@ class Saddle_OAuth_Consent {
 			)
 		) . '</p>';
 
-		echo '<p>' . esc_html__( 'Deletions and overwrites will still show you a preview and ask for confirmation every time. You can disconnect this app at any point from Saddle → Connections.', 'saddle' ) . '</p>';
+		echo '<p>' . esc_html__( 'Deletions and overwrites will still show you a preview and ask for confirmation every time. You can disconnect this app at any point from Saddle → AI apps.', 'saddle' ) . '</p>';
 
 		echo '<p>' . esc_html(
 			sprintf(
@@ -186,41 +174,32 @@ class Saddle_OAuth_Consent {
 	}
 
 	/**
-	 * The access levels this site can offer an app, most limited first.
+	 * The access levels an app can be given, most limited first.
 	 *
-	 * Capped at the site's own level, because the consent screen must not offer
-	 * something the tier system would then refuse — a choice that silently does
-	 * nothing is worse than no choice at all. The wording matches the Permissions
-	 * screen (`admin/src/api.js`) deliberately: the same three levels described
-	 * two different ways is how an owner ends up unsure which one they picked.
+	 * All three are offered: access is per app now, so no site-wide level caps
+	 * the choice. The wording matches the AI apps page on purpose: the same
+	 * three levels described two different ways is how an owner ends up unsure
+	 * which one they picked.
 	 *
-	 * @param string $site_tier The site's configured tier.
 	 * @return array<string,array{title:string,summary:string}>
 	 */
-	private static function level_choices( $site_tier ) {
+	private static function level_choices() {
 		$all = array(
 			'read'  => array(
-				'title'   => __( 'Just reading', 'saddle' ),
+				'title'   => __( 'Read only', 'saddle' ),
 				'summary' => __( 'Reads posts, pages, media, and site information. Changes nothing.', 'saddle' ),
 			),
 			'write' => array(
-				'title'   => __( 'Reading & writing', 'saddle' ),
+				'title'   => __( 'Edit content', 'saddle' ),
 				'summary' => __( 'Also creates and edits posts, pages, and media. Every deletion previews and asks first.', 'saddle' ),
 			),
 			'admin' => array(
-				'title'   => __( 'Managing the site', 'saddle' ),
+				'title'   => __( 'Manage the site', 'saddle' ),
 				'summary' => __( 'Also manages settings, plugins, and themes. Overwrites and deletions ask first.', 'saddle' ),
 			),
 		);
 
-		$offered = array();
-		foreach ( $all as $tier => $choice ) {
-			if ( Saddle_Capabilities::rank( $tier ) <= Saddle_Capabilities::rank( $site_tier ) ) {
-				$offered[ $tier ] = $choice;
-			}
-		}
-
-		return $offered;
+		return $all;
 	}
 
 	/**
@@ -245,7 +224,15 @@ class Saddle_OAuth_Consent {
 		$decision = isset( $_POST['decision'] ) ? sanitize_text_field( wp_unslash( (string) $_POST['decision'] ) ) : 'deny';
 
 		if ( 'allow' !== $decision ) {
-			self::log( $pending, 'oauth-denied', __( 'Declined to connect an app', 'saddle' ) );
+			self::log(
+				$pending,
+				'oauth-denied',
+				sprintf(
+					/* translators: %s: the app's name. */
+					__( 'Declined to connect %s', 'saddle' ),
+					self::app_name( $pending )
+				)
+			);
 			self::bounce_back(
 				$pending,
 				array(
@@ -255,20 +242,12 @@ class Saddle_OAuth_Consent {
 			);
 		}
 
-		// The level the owner picked, never trusted as it arrives. An unknown name
-		// falls back to what the client asked for, and anything above the site's
-		// own level is clamped down to it — the same ceiling that applies at call
-		// time, applied here so the grant can never encode a promise the tier
-		// system will refuse to keep.
-		$site_tier = Saddle_Capabilities::get_site_tier();
-		$level     = isset( $_POST['saddle_level'] ) ? sanitize_key( wp_unslash( (string) $_POST['saddle_level'] ) ) : '';
+		// The level the owner picked, never trusted as it arrives. An unknown
+		// name means read: the safe answer, not what the client asked for.
+		$level = isset( $_POST['saddle_level'] ) ? sanitize_key( wp_unslash( (string) $_POST['saddle_level'] ) ) : '';
 
-		if ( ! in_array( $level, Saddle_Capabilities::tiers(), true ) ) {
-			$level = Saddle_OAuth::scope_to_tier( (string) $pending['scope'] );
-		}
-
-		if ( Saddle_Capabilities::rank( $level ) > Saddle_Capabilities::rank( $site_tier ) ) {
-			$level = $site_tier;
+		if ( ! in_array( $level, Saddle_Access::ROLES, true ) ) {
+			$level = 'read';
 		}
 
 		$scope = Saddle_OAuth::tier_to_scope( $level );
@@ -314,9 +293,10 @@ class Saddle_OAuth_Consent {
 			$pending,
 			'oauth-authorized',
 			sprintf(
-				/* translators: %s: the access level granted (read, write, or admin). */
-				__( 'Connected an app with OAuth at the “%s” level', 'saddle' ),
-				$level
+				/* translators: 1: the app's name, 2: the access it was given, e.g. "Read only". */
+				__( 'Connected %1$s (%2$s)', 'saddle' ),
+				self::app_name( $pending ),
+				Saddle_Access::labels()[ $level ]
 			)
 		);
 
@@ -365,7 +345,7 @@ class Saddle_OAuth_Consent {
 	 *
 	 * @param array  $pending Pending request record.
 	 * @param string $action  Log action key.
-	 * @param string $summary One-line description.
+	 * @param string $summary One-line description, naming the app.
 	 */
 	private static function log( array $pending, $action, $summary ) {
 		if ( ! class_exists( 'Saddle_Log' ) ) {
@@ -376,8 +356,18 @@ class Saddle_OAuth_Consent {
 			array(
 				'action'  => $action,
 				'target'  => (string) $pending['client_id'],
-				'summary' => $summary . ' — ' . ( '' !== (string) $pending['client_name'] ? (string) $pending['client_name'] : (string) $pending['client_id'] ),
+				'summary' => $summary,
 			)
 		);
+	}
+
+	/**
+	 * The app's name as it introduced itself, or its client id.
+	 *
+	 * @param array $pending Pending request record.
+	 * @return string
+	 */
+	private static function app_name( array $pending ) {
+		return '' !== (string) $pending['client_name'] ? (string) $pending['client_name'] : (string) $pending['client_id'];
 	}
 }

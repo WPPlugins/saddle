@@ -87,7 +87,7 @@ function saddle_register_wc_abilities() {
 			'input_schema'        => array(
 				'type'       => 'object',
 				'default'    => (object) array(),
-				'properties' => (object) array(),
+				'properties' => array(),
 			),
 			'execute_callback'    => array( 'Saddle_WC_Abilities', 'check_setup' ),
 			'permission_callback' => Saddle_Capabilities::permission( 'read', 'read', 'wc-check-setup' ),
@@ -130,13 +130,20 @@ function saddle_register_wc_abilities() {
 			'label'               => __( 'Get WooCommerce product', 'saddle' ),
 			'description'         => __( 'Returns one product in full: prices, stock, visibility, categories, tags — and for a variable product, its variations with their attributes and prices. Read-only.', 'saddle' ),
 			'category'            => 'saddle',
+			// product_id is the name (R4). `id` is accepted too, because the
+			// content tools call it that and agents try it first; the callback
+			// requires one of the two.
 			'input_schema'        => array(
 				'type'       => 'object',
-				'required'   => array( 'product_id' ),
+				'default'    => (object) array(),
 				'properties' => array(
 					'product_id' => array(
 						'type'        => 'integer',
-						'description' => __( 'The product ID to read.', 'saddle' ),
+						'description' => __( 'The product ID to read. Required.', 'saddle' ),
+					),
+					'id'         => array(
+						'type'        => 'integer',
+						'description' => __( 'The same product ID, under the name the content tools use. Give product_id or id.', 'saddle' ),
 					),
 				),
 			),
@@ -146,11 +153,20 @@ function saddle_register_wc_abilities() {
 		)
 	);
 
+	// Order rows are customer personal data, so they need Edit content
+	// (#321). An add-on from before the 2026-09-26 split (Saddle Pro 1.6.1
+	// and older) registers this name itself at Read only, at priority 20, and
+	// saddle_register_ability_once() would keep that copy. Replace it, so the
+	// stricter level holds on every site; the code behind it is the same.
+	if ( function_exists( 'wp_unregister_ability' ) && function_exists( 'wp_has_ability' ) && wp_has_ability( 'saddle/wc-list-orders' ) ) {
+		wp_unregister_ability( 'saddle/wc-list-orders' );
+	}
+
 	saddle_register_ability_once(
 		'saddle/wc-list-orders',
 		array(
 			'label'               => __( 'List WooCommerce orders', 'saddle' ),
-			'description'         => __( 'Lists orders as compact rows (id, status, date, total, customer, item count), filterable by status. Paginated, HPOS-native. Read-only — order rows include customer name and email.', 'saddle' ),
+			'description'         => __( 'Lists orders as compact rows (id, status, date, total, customer, item count), filterable by status. Paginated, HPOS-native. Changes nothing, but each row carries the customer\'s name and email, so this tool needs the Edit content access level, not Read only.', 'saddle' ),
 			'category'            => 'saddle',
 			'input_schema'        => array(
 				'type'       => 'object',
@@ -171,8 +187,11 @@ function saddle_register_wc_abilities() {
 				),
 			),
 			'execute_callback'    => array( 'Saddle_WC_Abilities', 'list_orders' ),
-			'permission_callback' => Saddle_Capabilities::permission( 'read', 'edit_shop_orders', 'wc-list-orders' ),
-			'meta'                => saddle_ability_meta( true, false, true, 'read' ),
+			// Customer personal data (#321): names and emails need Edit content,
+			// not the Read only level every new app starts at. Still read-only
+			// in what it does, so the annotation stays readonly.
+			'permission_callback' => Saddle_Capabilities::permission( 'write', 'edit_shop_orders', 'wc-list-orders' ),
+			'meta'                => saddle_ability_meta( true, false, true, 'write' ),
 		)
 	);
 }
@@ -254,6 +273,37 @@ class Saddle_WC_Abilities {
 	}
 
 	/**
+	 * The product to read: `product_id`, or `id` when that is what was sent.
+	 *
+	 * @param mixed $input Ability input.
+	 * @return int|WP_Error
+	 */
+	private static function product_id_from( $input ) {
+		$input = is_array( $input ) ? $input : array();
+		$named = isset( $input['product_id'] ) ? (int) $input['product_id'] : 0;
+		$alias = isset( $input['id'] ) ? (int) $input['id'] : 0;
+
+		if ( $named > 0 && $alias > 0 && $named !== $alias ) {
+			return new WP_Error(
+				'saddle_ambiguous_product',
+				__( 'product_id and id name different products. Send one of them.', 'saddle' ),
+				array( 'status' => 400 )
+			);
+		}
+
+		$id = $named > 0 ? $named : $alias;
+		if ( $id < 1 ) {
+			return new WP_Error(
+				'saddle_missing_product_id',
+				__( 'Send the product\'s ID as product_id.', 'saddle' ),
+				array( 'status' => 400 )
+			);
+		}
+
+		return $id;
+	}
+
+	/**
 	 * saddle/wc-get-product.
 	 *
 	 * @param array $input Ability input.
@@ -264,7 +314,12 @@ class Saddle_WC_Abilities {
 			return Saddle_WC::not_active_error();
 		}
 
-		$product = wc_get_product( isset( $input['product_id'] ) ? (int) $input['product_id'] : 0 );
+		$product_id = self::product_id_from( $input );
+		if ( is_wp_error( $product_id ) ) {
+			return $product_id;
+		}
+
+		$product = wc_get_product( $product_id );
 		if ( ! $product ) {
 			return new WP_Error( 'saddle_not_found', __( 'No product with that ID.', 'saddle' ) );
 		}

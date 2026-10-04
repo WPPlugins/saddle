@@ -1,165 +1,260 @@
 /**
- * Connect tab — the steady state.
+ * AI apps → Connected (#285, #309): one row per app that can reach the site.
  *
- * A list of connected apps you can trust at a glance (what's connected, when it
- * last talked to the site, from where) plus one clear action: Connect an app,
- * which opens the guided wizard. The endpoint test and server health checks
- * live behind a disclosure — they're for troubleshooting, not for every visit.
+ * Each row is an app with its own access: a dropdown of Read only, Edit
+ * content, Manage the site, changed on the spot (`POST
+ * /connections/{id}/role`), one line under its name (when it was last used
+ * or connected), and a ⋯ menu for the setup guide, a new key and
+ * disconnecting. Keys and apps that signed in themselves are one list, from
+ * the connection registry. With nothing connected the page shows a light
+ * tile per app instead (QuickStart); a tile, the "Another MCP app" link, or
+ * the section button once an app is connected, opens the connect drawer
+ * (ConnectApps). The site's address sits on one line under either. The
+ * endpoint test and server health checks are their own collapsed section
+ * (ConnectionDetails), which Settings → Advanced shows.
  */
 import { useState, useEffect } from '@wordpress/element';
 import apiFetch from '@wordpress/api-fetch';
 import {
 	Button,
-	Spinner,
 	Collapsible,
-	PageHeader,
-	EmptyState,
 	RowList,
 	Row,
-	StatusDot,
 	Badge,
 	Snippet,
-	Card,
-	CardContent,
 	HelpTip,
-	NativeSelect,
+	Select,
+	DropdownMenu,
+	DropdownItem,
+	DropdownSeparator,
+	IconButton,
+	CopyButton,
 	useConfirm,
 	toast,
 } from '@plugpress/ui';
+import SectionHeader from './SectionHeader';
 import { __, sprintf } from '@wordpress/i18n';
-import { saddleData, api, LEVELS, tierUnlocks } from '../api';
+import { saddleData, api, connectionPath } from '../api';
+import { APPS, APP_GROUPS } from '../connect-apps';
+import { metaLine } from '../apps-logic';
+import { useConnections } from './ConnectApps';
 import ConnectionHealth from './ConnectionHealth';
 import McpDiagnostics from './McpDiagnostics';
 import SetupGuideDrawer from './SetupGuideDrawer';
-import { IconConnect, AppLogo, appKeyFromLabel } from './icons';
+import { AppLogo, appKeyFromLabel } from './icons';
+import { icons } from '../icons/kit';
 
 const MCP_URL = saddleData.mcpUrl || '';
 
-// A title with an optional "?" beside it — the long explanation rides a tooltip
-// so the page stays scannable instead of carrying a paragraph under every
-// heading. Same idiom as Guidance's Heading and Dashboard's StatLabel.
-const Titled = ( { children, help } ) => (
-	<span className="saddle-apps__titled">
-		{ children }
-		{ help && <HelpTip>{ help }</HelpTip> }
-	</span>
-);
+/**
+ * The three roles, in the order the dropdown lists them. The words match
+ * `Saddle_Access::labels()`; each `hint` is what that role adds, shown under
+ * its name in the open list, so the choice explains itself where it is made.
+ */
+export const ROLES = [
+	{
+		key: 'read',
+		label: __( 'Read only', 'saddle' ),
+		hint: __( 'Looks at everything, changes nothing', 'saddle' ),
+	},
+	{
+		key: 'write',
+		label: __( 'Edit content', 'saddle' ),
+		hint: __( 'Posts, pages, media, menus and SEO', 'saddle' ),
+	},
+	{
+		key: 'admin',
+		label: __( 'Manage the site', 'saddle' ),
+		hint: __( 'Also plugins, themes, updates and settings', 'saddle' ),
+	},
+];
 
-const DATE_FMT = new Intl.DateTimeFormat( undefined, {
-	dateStyle: 'medium',
-	timeStyle: 'short',
-} );
+// The open list shows each role's hint under its name; the closed box shows
+// the name only (the hint is hidden there in CSS).
+const ROLE_OPTIONS = ROLES.map( ( r ) => ( {
+	value: r.key,
+	label: (
+		<span className="saddle-role">
+			<span className="saddle-role__name">{ r.label }</span>
+			<span className="saddle-role__hint">{ r.hint }</span>
+		</span>
+	),
+} ) );
 
-const when = ( ts ) => ( ts ? DATE_FMT.format( new Date( ts * 1000 ) ) : null );
+const roleLabel = ( key ) =>
+	( ROLES.find( ( r ) => r.key === key ) || {} ).label || key;
 
-// A connection this old that has never made a request almost certainly never
-// finished setup — the list says so, so stale keys don't linger unnoticed.
-const NEVER_USED_STALE_SECONDS = 48 * 3600;
+/**
+ * What an app's role is. Until the server sends one (an older Core), a
+ * grant's own level stands in, and a key falls back to the site's tier.
+ *
+ * @param {Object} c        A row from GET /connections.
+ * @param {string} siteTier The site's tier.
+ * @return {string} read, write or admin.
+ */
+const roleOf = ( c, siteTier ) =>
+	c.role || ( 'oauth' === c.kind ? c.level : siteTier ) || 'read';
 
-const isStaleNeverUsed = ( c ) =>
-	! c.last_used &&
-	c.created &&
-	Date.now() / 1000 - c.created > NEVER_USED_STALE_SECONDS;
+/**
+ * The app as the owner knows it: what they named it, else the app Saddle
+ * recognised, else what the app calls itself.
+ *
+ * @param {Object} c A row from GET /connections.
+ * @return {string} Label.
+ */
+function nameOf( c ) {
+	const app = APPS.find( ( a ) => a.key === c.app );
+	return c.name || ( app && app.label ) || c.client || __( 'App', 'saddle' );
+}
 
-const levelTitle = ( key ) =>
-	( LEVELS.find( ( l ) => l.key === key ) || {} ).title || key;
+/**
+ * The site's address for AI apps on one quiet line: a label, the address in
+ * a code chip, and Copy.
+ */
+function AddressLine() {
+	if ( ! MCP_URL ) {
+		return null;
+	}
+	return (
+		<p className="saddle-apps__address">
+			<span className="saddle-apps__address-label">
+				{ __( 'Address', 'saddle' ) }
+			</span>
+			<code className="saddle-apps__url">{ MCP_URL }</code>
+			<CopyButton
+				value={ MCP_URL }
+				variant="link"
+				copiedLabel={ __( 'Copied', 'saddle' ) }
+			>
+				{ __( 'Copy', 'saddle' ) }
+			</CopyButton>
+		</p>
+	);
+}
 
+/**
+ * Nothing connected yet: a light tile per app, logo and name, in the connect
+ * drawer's groups. A tile opens that app's setup; "Another MCP app" opens
+ * the generic one.
+ *
+ * @param {Object}   props
+ * @param {Function} props.onPick Called with an app key.
+ */
+function QuickStart( { onPick } ) {
+	const byKey = Object.fromEntries( APPS.map( ( a ) => [ a.key, a ] ) );
+	return (
+		<section className="saddle-stack saddle-quick">
+			<SectionHeader title={ __( 'Connect an app', 'saddle' ) } />
+			{ APP_GROUPS.map( ( g ) => (
+				<div key={ g.key } className="saddle-quick__group">
+					<h3
+						className="saddle-quick__group-title"
+						id={ `saddle-quick-${ g.key }` }
+					>
+						{ g.label }
+					</h3>
+					<div
+						className="saddle-quick__cards"
+						role="group"
+						aria-labelledby={ `saddle-quick-${ g.key }` }
+					>
+						{ g.apps
+							.filter( ( key ) => byKey[ key ] )
+							.map( ( key ) => (
+								<button
+									key={ key }
+									type="button"
+									className="saddle-quick__card"
+									onClick={ () => onPick( key ) }
+								>
+									<AppLogo app={ key } />
+									<span className="saddle-quick__name">
+										{ byKey[ key ].label }
+									</span>
+								</button>
+							) ) }
+					</div>
+				</div>
+			) ) }
+			<div className="saddle-quick__more">
+				<p className="saddle-quick__other">
+					<Button variant="link" onClick={ () => onPick( 'other' ) }>
+						{ __( 'Another MCP app', 'saddle' ) }
+					</Button>
+				</p>
+				<AddressLine />
+			</div>
+		</section>
+	);
+}
+
+/**
+ * @param {Object}   props
+ * @param {Array}    props.clients          The keys (GET /clients); a change
+ *                                          here reloads the list.
+ * @param {Function} props.onClientsChanged Reloads the keys.
+ * @param {Function} props.onClientRemoved  Drops a revoked key from the list.
+ * @param {string}   props.siteTier         The site's level (older Core).
+ * @param {Function} props.onConnect        Opens the connect drawer.
+ */
 export default function Apps( {
 	clients,
-	loading,
-	onConnect,
 	onClientsChanged,
 	onClientRemoved,
 	siteTier,
+	onConnect,
 } ) {
 	const confirm = useConfirm();
-	const [ showAdvanced, setShowAdvanced ] = useState( false );
-	const [ test, setTest ] = useState( null );
 	// The setup-guide drawer: { app, label, password? } — password only right
 	// after a rotation (shown once), otherwise placeholder mode.
 	const [ guide, setGuide ] = useState( null );
-	// Apps that connected through the sign-in screen rather than a pasted key.
-	// Listed separately because they behave differently: nothing was ever
-	// copied, and there is no key to rotate — only to take away.
-	const [ oauthConnections, setOauthConnections ] = useState( [] );
+	// The connect drawer reads the same cache, so it opens with this list's
+	// answer instead of fetching its own (R10).
+	const connections = useConnections();
+	const { refresh } = connections;
+	// null until the list arrives; an empty list if it can't.
+	let rows = null;
+	if ( Array.isArray( connections.data ) ) {
+		rows = connections.data;
+	} else if ( 'error' === connections.phase ) {
+		rows = [];
+	}
+	const setRows = ( next ) => connections.mutate( next( rows || [] ) );
 
-	const refreshOauth = () =>
-		api( 'oauth-connections' )
-			.then( ( res ) => setOauthConnections( res || [] ) )
-			.catch( () => setOauthConnections( [] ) );
-
+	// A new key, a removed key, or the wizard closing changes `clients`.
 	useEffect( () => {
-		refreshOauth();
-	}, [] );
+		refresh();
+	}, [ refresh, clients ] );
 
-	const revokeOauth = async ( c ) => {
-		const ok = await confirm( {
-			title: sprintf(
-				/* translators: %s: the app name. */
-				__( 'Disconnect “%s”?', 'saddle' ),
-				c.name
-			),
-			description: __(
-				'It loses access the moment you confirm — no waiting for anything to expire. To use it again you’ll approve it once more.',
-				'saddle'
-			),
-			danger: true,
-			confirmLabel: __( 'Disconnect', 'saddle' ),
-			cancelLabel: __( 'Keep it connected', 'saddle' ),
-		} );
-		if ( ! ok ) {
+	const changeRole = ( c, role ) => {
+		if ( role === roleOf( c, siteTier ) ) {
 			return;
 		}
-
-		// Optimistic, then reconcile — the same pattern the key list uses, so a
-		// failed refetch surfaces as a toast rather than a silently stale row.
-		setOauthConnections( ( list ) =>
-			list.filter( ( x ) => x.id !== c.id )
+		// Optimistic, then reconcile.
+		setRows( ( list ) =>
+			list.map( ( x ) => ( x.id === c.id ? { ...x, role } : x ) )
 		);
-
-		api( `oauth-connections/${ c.id }`, { method: 'DELETE' } )
-			.then( refreshOauth )
-			.catch( ( e ) => {
-				toast.error( e.message );
-				refreshOauth();
-			} );
-	};
-
-	// Apps that sign in themselves are granted a level once, at the consent
-	// screen, and used to be stuck with it — an app that requests no scope
-	// (ChatGPT does not request one) landed on read and no screen anywhere could
-	// raise it. This is that screen.
-	const changeOauthLevel = ( c, level ) => {
-		if ( level === c.level ) {
-			return;
-		}
-
-		// Optimistic, then reconcile — the same pattern revoke uses above.
-		setOauthConnections( ( list ) =>
-			list.map( ( x ) => ( x.id === c.id ? { ...x, level } : x ) )
-		);
-
-		api( `oauth-connections/${ c.id }`, {
+		api( connectionPath( c.id, 'role' ), {
 			method: 'POST',
-			data: { level },
+			data: { role },
 		} )
 			.then( () => {
 				toast.success(
 					sprintf(
-						/* translators: 1: the app name, 2: its new access level. */
+						/* translators: 1: the app name, 2: its access, such as "Edit content". */
 						__(
-							'“%1$s” is now set to “%2$s”. Refresh or reopen the app to pick up its new tools — apps don’t notice on their own.',
+							'%1$s is now set to “%2$s”. Reopen the app to pick up its new tools.',
 							'saddle'
 						),
-						c.name,
-						levelTitle( level )
+						nameOf( c ),
+						roleLabel( role )
 					)
 				);
-				refreshOauth();
+				refresh();
 			} )
 			.catch( ( e ) => {
 				toast.error( e.message );
-				refreshOauth();
+				refresh();
 			} );
 	};
 
@@ -168,10 +263,10 @@ export default function Apps( {
 			title: sprintf(
 				/* translators: %s: the app name. */
 				__( 'Rotate “%s”’s key?', 'saddle' ),
-				c.label || c.name
+				nameOf( c )
 			),
 			description: __(
-				'The current key stops working the moment you confirm, and a fresh one is issued under the same name. You’ll paste the new setup into the app right after — until then it can’t connect.',
+				'The current key stops working when you confirm, and a new one is issued under the same name. The app can’t connect until you paste the new setup into it.',
 				'saddle'
 			),
 			danger: true,
@@ -181,7 +276,8 @@ export default function Apps( {
 		if ( ! ok ) {
 			return;
 		}
-		api( `clients/${ c.uuid }/rotate`, { method: 'POST' } )
+		const uuid = c.id.replace( /^key:/, '' );
+		api( `clients/${ uuid }/rotate`, { method: 'POST' } )
 			.then( ( res ) => {
 				setGuide( {
 					app: appKeyFromLabel( res.label || res.name ),
@@ -196,16 +292,22 @@ export default function Apps( {
 	};
 
 	const askRevoke = async ( c ) => {
+		const isKey = 'key' === c.kind;
 		const ok = await confirm( {
 			title: sprintf(
 				/* translators: %s: the app name. */
 				__( 'Disconnect “%s”?', 'saddle' ),
-				c.label || c.name
+				nameOf( c )
 			),
-			description: __(
-				'Its sign-in key stops working the moment you confirm — the app loses access to this site immediately. This can’t be undone, but you can always connect the app again with a fresh key.',
-				'saddle'
-			),
+			description: isKey
+				? __(
+						'Its key stops working when you confirm, and the app loses access to this site. You can connect it again later with a new key.',
+						'saddle'
+				  )
+				: __(
+						'It loses access when you confirm. To use it again, you approve it once more.',
+						'saddle'
+				  ),
 			danger: true,
 			confirmLabel: __( 'Disconnect', 'saddle' ),
 			cancelLabel: __( 'Keep it connected', 'saddle' ),
@@ -213,12 +315,17 @@ export default function Apps( {
 		if ( ! ok ) {
 			return;
 		}
-		api( `clients/${ c.uuid }`, { method: 'DELETE' } )
+		const path = isKey
+			? `clients/${ c.id.replace( /^key:/, '' ) }`
+			: `oauth-connections/${ c.id.replace( /^oauth:/, '' ) }`;
+
+		// Optimistic, then reconcile: a failed refetch surfaces as a toast
+		// rather than a silently stale row.
+		setRows( ( list ) => list.filter( ( x ) => x.id !== c.id ) );
+		api( path, { method: 'DELETE' } )
 			.then( () => {
-				// Optimistic: the row disappears immediately on DELETE
-				// success; the refetch below only reconciles with the server.
-				if ( onClientRemoved ) {
-					onClientRemoved( c.uuid );
+				if ( isKey && onClientRemoved ) {
+					onClientRemoved( c.id.replace( /^key:/, '' ) );
 				}
 				toast.success(
 					__(
@@ -226,12 +333,177 @@ export default function Apps( {
 						'saddle'
 					)
 				);
-				if ( onClientsChanged ) {
+				if ( isKey && onClientsChanged ) {
 					onClientsChanged();
 				}
+				refresh();
 			} )
-			.catch( ( e ) => toast.error( e.message ) );
+			.catch( ( e ) => {
+				toast.error( e.message );
+				refresh();
+			} );
 	};
+
+	const none = null !== rows && 0 === rows.length;
+
+	return (
+		<>
+			{ none && onConnect && (
+				<QuickStart onPick={ ( key ) => onConnect( key ) } />
+			) }
+
+			{ ! ( none && onConnect ) && (
+				<section className="saddle-stack saddle-apps">
+					<SectionHeader
+						title={ __( 'Connected', 'saddle' ) }
+						actions={
+							onConnect && (
+								<Button
+									variant="primary"
+									size="sm"
+									onClick={ () => onConnect() }
+								>
+									{ __( 'Connect an app', 'saddle' ) }
+								</Button>
+							)
+						}
+					/>
+
+					<RowList loading={ null === rows } loadingRows={ 1 }>
+						{ null !== rows && 0 === rows.length && (
+							<Row
+								title={
+									<span className="saddle-apps__empty">
+										{ __(
+											'No apps connected yet.',
+											'saddle'
+										) }
+									</span>
+								}
+							/>
+						) }
+						{ ( rows || [] ).map( ( c ) => (
+							<Row
+								key={ c.id }
+								icon={
+									<AppLogo
+										app={
+											c.app ||
+											appKeyFromLabel(
+												c.name || c.client
+											)
+										}
+									/>
+								}
+								title={ nameOf( c ) }
+								description={ metaLine( c ) }
+								actions={
+									<>
+										<Select
+											className="saddle-apps__access"
+											contentClassName="saddle-role__list"
+											options={ ROLE_OPTIONS }
+											value={ roleOf( c, siteTier ) }
+											aria-label={ sprintf(
+												/* translators: %s: the app name. */
+												__(
+													'What %s can do',
+													'saddle'
+												),
+												nameOf( c )
+											) }
+											onChange={ ( role ) =>
+												changeRole( c, role )
+											}
+										/>
+										<DropdownMenu
+											trigger={
+												<IconButton
+													aria-label={ sprintf(
+														/* translators: %s: the app name. */
+														__(
+															'More for %s',
+															'saddle'
+														),
+														nameOf( c )
+													) }
+												>
+													<icons.MoreHorizontal
+														size={ 16 }
+													/>
+												</IconButton>
+											}
+										>
+											{ 'key' === c.kind && (
+												<>
+													<DropdownItem
+														onSelect={ () =>
+															setGuide( {
+																app: appKeyFromLabel(
+																	c.name
+																),
+																label: nameOf(
+																	c
+																),
+															} )
+														}
+													>
+														{ __(
+															'Setup guide',
+															'saddle'
+														) }
+													</DropdownItem>
+													<DropdownItem
+														onSelect={ () =>
+															askRotate( c )
+														}
+													>
+														{ __(
+															'Rotate key',
+															'saddle'
+														) }
+													</DropdownItem>
+													<DropdownSeparator />
+												</>
+											) }
+											<DropdownItem
+												danger
+												onSelect={ () =>
+													askRevoke( c )
+												}
+											>
+												{ __( 'Disconnect', 'saddle' ) }
+											</DropdownItem>
+										</DropdownMenu>
+									</>
+								}
+							/>
+						) ) }
+					</RowList>
+					<AddressLine />
+				</section>
+			) }
+
+			{ guide && (
+				<SetupGuideDrawer
+					open={ !! guide }
+					onOpenChange={ ( open ) => ! open && setGuide( null ) }
+					app={ guide.app }
+					label={ guide.label }
+					password={ guide.password }
+				/>
+			) }
+		</>
+	);
+}
+
+/**
+ * Connection details: the address, an endpoint test, the server health checks
+ * and the request record. For troubleshooting, so it starts collapsed.
+ */
+export function ConnectionDetails() {
+	const [ open, setOpen ] = useState( false );
+	const [ test, setTest ] = useState( null );
 
 	// Live round-trip against the MCP endpoint using the admin session. The
 	// adapter's HTTP transport requires an MCP session, so initialize first to
@@ -295,322 +567,12 @@ export default function Apps( {
 	};
 
 	return (
-		<div className="saddle-apps">
-			<PageHeader
-				title={
-					<Titled
-						help={ __(
-							'Every app here has its own sign-in you can take away at any moment, and they all follow the same rules you set on Permissions.',
-							'saddle'
-						) }
-					>
-						{ __( 'Connected apps', 'saddle' ) }
-					</Titled>
-				}
-				description={ __(
-					'Apps you’ve let talk to this site.',
-					'saddle'
-				) }
-				actions={
-					<Button variant="primary" onClick={ onConnect }>
-						{ __( 'Connect an app', 'saddle' ) }
-					</Button>
-				}
-			/>
-
-			{ loading && <Spinner /> }
-
-			{ /* Empty only when BOTH kinds are absent — an OAuth-only site is
-			     connected, whatever the key list says. */ }
-			{ ! loading &&
-				clients.length === 0 &&
-				oauthConnections.length === 0 && (
-					<EmptyState
-						icon={ <IconConnect /> }
-						title={ __( 'Nothing connected yet', 'saddle' ) }
-						description={ __(
-							'Connect Claude, Cursor, or another AI app — it takes about a minute.',
-							'saddle'
-						) }
-						actions={
-							<Button variant="primary" onClick={ onConnect }>
-								{ __( 'Connect an app', 'saddle' ) }
-							</Button>
-						}
-					/>
-				) }
-
-			{ /* Both kinds live in ONE card: they are one mental list ("what can
-			     reach my site"), and two boxes for what is often two rows was
-			     the clutter. The divider below carries the distinction. */ }
-			{ ! loading &&
-				( clients.length > 0 || oauthConnections.length > 0 ) && (
-					<Card className="saddle-apps__card">
-						<CardContent className="saddle-apps__cardbody">
-							{ clients.length > 0 && (
-								<RowList>
-									{ clients.map( ( c ) => (
-										<Row
-											key={ c.uuid }
-											icon={
-												<AppLogo
-													app={ appKeyFromLabel(
-														c.label || c.name
-													) }
-												/>
-											}
-											title={
-												<>
-													<StatusDot
-														tone={
-															c.last_used
-																? 'success'
-																: 'neutral'
-														}
-													/>{ ' ' }
-													{ c.label || c.name }
-												</>
-											}
-											description={
-												( c.last_used
-													? sprintf(
-															/* translators: %s: date and time. */
-															__(
-																'Last active %s',
-																'saddle'
-															),
-															when( c.last_used )
-													  )
-													: __(
-															'Hasn’t connected yet — it will on first use',
-															'saddle'
-													  ) ) +
-												( isStaleNeverUsed( c )
-													? ` · ${ __(
-															'never connected — safe to disconnect',
-															'saddle'
-													  ) }`
-													: '' ) +
-												( c.last_ip
-													? ` · ${ c.last_ip }`
-													: '' ) +
-												( c.hint
-													? ` · ${ __(
-															'key',
-															'saddle'
-													  ) } ····${ c.hint }`
-													: '' )
-											}
-											actions={
-												<>
-													<Button
-														variant="link"
-														onClick={ () =>
-															setGuide( {
-																app: appKeyFromLabel(
-																	c.label ||
-																		c.name
-																),
-																label:
-																	c.label ||
-																	c.name,
-															} )
-														}
-													>
-														{ __(
-															'Setup guide',
-															'saddle'
-														) }
-													</Button>
-													<Button
-														variant="link"
-														onClick={ () =>
-															askRotate( c )
-														}
-													>
-														{ __(
-															'Rotate key',
-															'saddle'
-														) }
-													</Button>
-													<Button
-														variant="link"
-														className="saddle-link-danger"
-														onClick={ () =>
-															askRevoke( c )
-														}
-													>
-														{ __(
-															'Disconnect',
-															'saddle'
-														) }
-													</Button>
-												</>
-											}
-										/>
-									) ) }
-								</RowList>
-							) }
-
-							{ oauthConnections.length > 0 && (
-								<>
-									<div className="saddle-apps__divider">
-										<Titled
-											help={ __(
-												'These connected through the sign-in screen instead of a pasted key — ChatGPT works this way. Disconnecting one takes effect immediately.',
-												'saddle'
-											) }
-										>
-											{ __(
-												'Signed in themselves',
-												'saddle'
-											) }
-										</Titled>
-									</div>
-									<RowList>
-										{ oauthConnections.map( ( c ) => (
-											<Row
-												key={ c.id }
-												icon={
-													<AppLogo
-														app={ appKeyFromLabel(
-															c.name
-														) }
-													/>
-												}
-												title={
-													<>
-														<StatusDot
-															tone={
-																c.last_used
-																	? 'success'
-																	: 'neutral'
-															}
-														/>{ ' ' }
-														{ c.name }
-													</>
-												}
-												description={
-													<>
-														<NativeSelect
-															value={ c.level }
-															aria-label={ sprintf(
-																/* translators: %s: the app name. */
-																__(
-																	'Access level for %s',
-																	'saddle'
-																),
-																c.name
-															) }
-															onChange={ ( e ) =>
-																changeOauthLevel(
-																	c,
-																	e.target
-																		.value
-																)
-															}
-														>
-															{ LEVELS.filter(
-																( l ) =>
-																	tierUnlocks(
-																		siteTier ||
-																			c.level,
-																		l.key
-																	)
-															).map( ( l ) => (
-																<option
-																	key={
-																		l.key
-																	}
-																	value={
-																		l.key
-																	}
-																>
-																	{ l.title }
-																</option>
-															) ) }
-														</NativeSelect>{ ' ' }
-														{ sprintf(
-															/* translators: %s: WordPress username. */
-															__(
-																'acting as %s',
-																'saddle'
-															),
-															c.user_login
-														) }
-													</>
-												}
-												actions={
-													<>
-														<Badge
-															tone={
-																c.verified
-																	? undefined
-																	: 'warning'
-															}
-														>
-															{ c.verified
-																? __(
-																		'Verified',
-																		'saddle'
-																  )
-																: __(
-																		'Unverified',
-																		'saddle'
-																  ) }
-														</Badge>
-														<Button
-															variant="ghost"
-															size="sm"
-															onClick={ () =>
-																revokeOauth( c )
-															}
-														>
-															{ __(
-																'Disconnect',
-																'saddle'
-															) }
-														</Button>
-													</>
-												}
-											/>
-										) ) }
-									</RowList>
-								</>
-							) }
-
-							{ /* The link stays a real link — a tooltip can hold
-							     the explanation, but not something clickable. */ }
-							{ clients.length > 0 &&
-								window.saddleData?.profileUrl && (
-									<p className="saddle-apps__cardfoot">
-										<a
-											href={
-												window.saddleData.profileUrl
-											}
-										>
-											{ __(
-												'Manage these keys in WordPress',
-												'saddle'
-											) }
-										</a>
-										<HelpTip>
-											{ __(
-												'These keys also appear under Users → Profile → Application Passwords — the same keys, and either place works for revoking.',
-												'saddle'
-											) }
-										</HelpTip>
-									</p>
-								) }
-						</CardContent>
-					</Card>
-				) }
-
+		<section className="saddle-section saddle-details">
+			<SectionHeader title={ __( 'Connection details', 'saddle' ) } />
 			<Collapsible
-				className="saddle-apps__more"
-				open={ showAdvanced }
-				onOpenChange={ setShowAdvanced }
-				trigger={ __( 'Connection details & health', 'saddle' ) }
+				open={ open }
+				onOpenChange={ setOpen }
+				trigger={ __( 'Health and diagnostics', 'saddle' ) }
 			>
 				<div className="saddle-apps__advanced">
 					{ /* Label stacked ABOVE the control rather than ridden into
@@ -661,11 +623,11 @@ export default function Apps( {
 						<HelpTip>
 							{ saddleData.adapter
 								? __(
-										'Saddle is using the MCP Adapter plugin, which is active on this site. Your tools, access levels and approvals are unchanged — this only affects how requests are carried.',
+										'Saddle is using the MCP Adapter plugin, which is active on this site. It changes only how requests are carried, not your tools, access levels or approvals.',
 										'saddle'
 								  )
 								: __(
-										'Saddle speaks MCP itself, so there is nothing else to install. If you ever add the separate MCP Adapter plugin, Saddle will use it automatically; your tools, access levels and approvals stay the same either way.',
+										'Saddle speaks MCP itself, so there is nothing else to install. If you add the MCP Adapter plugin, Saddle uses it. Your tools, access levels and approvals stay the same.',
 										'saddle'
 								  ) }
 						</HelpTip>
@@ -673,16 +635,6 @@ export default function Apps( {
 					<McpDiagnostics />
 				</div>
 			</Collapsible>
-
-			{ guide && (
-				<SetupGuideDrawer
-					open={ !! guide }
-					onOpenChange={ ( open ) => ! open && setGuide( null ) }
-					app={ guide.app }
-					label={ guide.label }
-					password={ guide.password }
-				/>
-			) }
-		</div>
+		</section>
 	);
 }

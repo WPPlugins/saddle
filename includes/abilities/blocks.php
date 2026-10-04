@@ -86,7 +86,7 @@ function saddle_register_block_abilities() {
 			'input_schema'        => array(
 				'type'       => 'object',
 				'default'    => (object) array(),
-				'properties' => (object) array(),
+				'properties' => array(),
 			),
 			'execute_callback'    => array( 'Saddle_Blocks_Abilities', 'get_design_tokens' ),
 			'permission_callback' => Saddle_Capabilities::permission( 'read', 'read', 'get-design-tokens' ),
@@ -133,7 +133,7 @@ function saddle_register_block_abilities() {
 			'input_schema'        => array(
 				'type'       => 'object',
 				'default'    => (object) array(),
-				'properties' => (object) array(),
+				'properties' => array(),
 			),
 			'execute_callback'    => array( 'Saddle_Blocks_Abilities', 'list_section_recipes' ),
 			'permission_callback' => Saddle_Capabilities::permission( 'read', 'read', 'list-section-recipes' ),
@@ -172,7 +172,7 @@ function saddle_register_block_abilities() {
 			'input_schema'        => array(
 				'type'       => 'object',
 				'default'    => (object) array(),
-				'properties' => (object) array(),
+				'properties' => array(),
 			),
 			'execute_callback'    => array( 'Saddle_Blocks_Abilities', 'get_design_system' ),
 			'permission_callback' => Saddle_Capabilities::permission( 'read', 'read', 'get-design-system' ),
@@ -298,7 +298,7 @@ function saddle_register_block_abilities() {
 		'saddle/edit-block',
 		array(
 			'label'               => __( 'Edit block', 'saddle' ),
-			'description'         => __( 'Rewrites one addressed block on a post or page. Provide "content" and/or "attrs" — the block is recomposed from its existing values with yours applied (same authoring semantics as saddle/set-blocks), children are kept untouched. The result is validated before saving, and the previous state is kept as a revision. Response "warnings" flag attributes that will silently not render.', 'saddle' ),
+			'description'         => __( 'Rewrites one addressed block on a post or page. Provide "content" and/or "attrs" — the block is recomposed from its existing values with yours applied (same authoring semantics as saddle/set-blocks), children are kept untouched. The exception is a block whose content IS its children: a core/list "content" array replaces all of its items, and a core/quote "content" string replaces its paragraphs. The result is validated before saving, and the previous state is kept as a revision. Response "warnings" flag attributes that will silently not render.', 'saddle' ),
 			'category'            => 'saddle',
 			'input_schema'        => array(
 				'type'       => 'object',
@@ -330,7 +330,7 @@ function saddle_register_block_abilities() {
 		'saddle/move-block',
 		array(
 			'label'               => __( 'Move block', 'saddle' ),
-			'description'         => __( 'Moves an addressed block (with its subtree) to a new parent and position on the same post or page. Both addresses come from the same saddle/get-blocks read. Moving a block into its own subtree is refused; the result is validated before saving. Re-read the page afterwards: addresses shift.', 'saddle' ),
+			'description'         => __( 'Moves an addressed block (with its subtree) to a new parent and position on the same post or page. Both addresses come from the same saddle/get-blocks read. Moving a block into its own subtree is refused; the result is validated before saving. A position past the end puts the block last, and the reply says where it went. A move that would leave the block where it is changes nothing and is refused. Re-read the page afterwards: addresses shift.', 'saddle' ),
 			'category'            => 'saddle',
 			'input_schema'        => array(
 				'type'       => 'object',
@@ -629,6 +629,9 @@ class Saddle_Blocks_Abilities {
 				'summary' => 'global-styles' === $store
 					? __( 'Seed a starter design system into this site\'s global styles: 6 brand colors (one accent), a 6-step type scale, and a 7-step 8px spacing scale. Existing tokens are not removed, and it will appear in Appearance → Editor → Styles.', 'saddle' )
 					: __( 'Seed a starter design system: 6 brand colors (one accent), a 6-step type scale, and a 7-step 8px spacing scale. Existing tokens are not removed.', 'saddle' ),
+				'done'    => 'global-styles' === $store
+					? __( 'Added a starter design system to this site\'s global styles: 6 brand colors, a type scale and a spacing scale. Existing tokens were kept.', 'saddle' )
+					: __( 'Added a starter design system: 6 brand colors, a type scale and a spacing scale. Existing tokens were kept.', 'saddle' ),
 				'preview' => array(
 					'store' => $store,
 					'spec'  => $spec,
@@ -728,7 +731,7 @@ class Saddle_Blocks_Abilities {
 			$sizes[] = array(
 				'slug' => $slug,
 				/* translators: %d: the font size in pixels. */
-				'name' => sprintf( __( 'Brand %dpx', 'saddle' ), $px ),
+				'name' => sprintf( _x( 'Brand %dpx', 'font size preset name', 'saddle' ), $px ),
 				'size' => $px . 'px',
 			);
 			++$added['sizes'];
@@ -748,7 +751,7 @@ class Saddle_Blocks_Abilities {
 			$steps[] = array(
 				'slug' => $slug,
 				/* translators: %d: the spacing step in pixels. */
-				'name' => sprintf( __( 'Brand %dpx', 'saddle' ), $px ),
+				'name' => sprintf( _x( 'Brand %dpx', 'spacing preset name', 'saddle' ), $px ),
 				'size' => $px . 'px',
 			);
 			++$added['spacing'];
@@ -946,7 +949,9 @@ class Saddle_Blocks_Abilities {
 	 *
 	 * The block is recomposed through the authoring layer from its existing
 	 * attrs with the patch applied, so markup-sourced values stay consistent
-	 * with the attribute JSON; existing children are reattached untouched.
+	 * with the attribute JSON; existing children are reattached untouched,
+	 * unless the content itself built new ones (a list's items, a quote's
+	 * paragraph), which then replace them (#250).
 	 *
 	 * @param array $input Ability input.
 	 * @return array|WP_Error
@@ -962,7 +967,8 @@ class Saddle_Blocks_Abilities {
 		$tree    = Saddle_Blocks_Tree::parse( $post->post_content );
 		$node    = '' !== $address ? Saddle_Blocks_Tree::get( $tree, $address ) : null;
 		if ( ! $node ) {
-			return new WP_Error( 'saddle_bad_address', sprintf( 'No block at address %s.', $address ) );
+			/* translators: %s: block address, such as 0.1. */
+			return new WP_Error( 'saddle_bad_address', sprintf( __( 'No block at address %s.', 'saddle' ), $address ) );
 		}
 
 		$has_content = array_key_exists( 'content', $input );
@@ -987,8 +993,11 @@ class Saddle_Blocks_Abilities {
 			return $fresh;
 		}
 
-		// Reattach existing children (content/attrs edits never touch them).
-		if ( $node['innerBlocks'] ) {
+		// Reattach existing children, unless the content shorthand already
+		// composed the block's children: for a list or a quote the content IS
+		// the children, and reattaching the old ones would orphan them
+		// outside a wrapper built to hold the new ones (#250).
+		if ( $node['innerBlocks'] && ! $fresh['innerBlocks'] ) {
 			$open  = (string) $fresh['innerHTML'];
 			$close = '';
 			// Split the recomposed wrapper back into open/close halves.
@@ -1067,7 +1076,8 @@ class Saddle_Blocks_Abilities {
 		$tree = Saddle_Blocks_Tree::parse( $post->post_content );
 		$node = Saddle_Blocks_Tree::get( $tree, $from );
 		if ( ! $node ) {
-			return new WP_Error( 'saddle_bad_address', sprintf( 'No block at address %s.', $from ) );
+			/* translators: %s: block address, such as 0.1. */
+			return new WP_Error( 'saddle_bad_address', sprintf( __( 'No block at address %s.', 'saddle' ), $from ) );
 		}
 
 		$without = Saddle_Blocks_Tree::remove( $tree, $from );
@@ -1081,7 +1091,33 @@ class Saddle_Blocks_Abilities {
 
 		$at = self::resolve_position( $without, $dest, $position );
 		if ( is_wp_error( $at ) ) {
-			return new WP_Error( 'saddle_bad_address', sprintf( 'No block at address %s.', $to_parent ) );
+			/* translators: %s: block address, such as 0.1. */
+			return new WP_Error( 'saddle_bad_address', sprintf( __( 'No block at address %s.', 'saddle' ), $to_parent ) );
+		}
+
+		// A position past the end is clamped to the end. Where the block lands
+		// is its address in the saved tree, which is what the reply and the log
+		// say. Landing where it started changes nothing, so it is refused
+		// rather than saved and logged as "moved from 1 to 1".
+		$new_address = '' === $dest ? (string) $at : $dest . '.' . $at;
+		$clamped     = $position > $at;
+		if ( $new_address === $from ) {
+			return new WP_Error(
+				'saddle_move_noop',
+				$clamped
+					? sprintf(
+						/* translators: 1: requested position, 2: block address, such as 0.1. */
+						__( 'Nothing moved. Position %1$d is past the end of that container, so the block would go last, and the block at %2$s is already last there.', 'saddle' ),
+						$position,
+						$from
+					)
+					: sprintf(
+						/* translators: %s: block address, such as 0.1. */
+						__( 'Nothing moved. The block at %s is already in that place.', 'saddle' ),
+						$from
+					),
+				array( 'status' => 400 )
+			);
 		}
 
 		$next = Saddle_Blocks_Tree::insert( $without, $dest, $at, $node );
@@ -1094,7 +1130,6 @@ class Saddle_Blocks_Abilities {
 			return $count;
 		}
 
-		$new_address = '' === $dest ? (string) $at : $dest . '.' . $at;
 		Saddle_Log::record_action(
 			'move-block',
 			$post->ID,
@@ -1108,11 +1143,22 @@ class Saddle_Blocks_Abilities {
 			)
 		);
 
+		$note = __( 'Addresses shift after edits — re-read the page before addressing other nodes.', 'saddle' );
+		if ( $clamped ) {
+			$note = sprintf(
+				/* translators: 1: requested position, 2: block address it went to, 3: the note about addresses shifting. */
+				__( 'Position %1$d is past the end of that container, so the block went last, to %2$s. %3$s', 'saddle' ),
+				$position,
+				$new_address,
+				$note
+			);
+		}
+
 		return array(
 			'id'     => $post->ID,
 			'moved'  => $new_address,
 			'blocks' => $count,
-			'note'   => __( 'Addresses shift after edits — re-read the page before addressing other nodes.', 'saddle' ),
+			'note'   => $note,
 		);
 	}
 
@@ -1138,7 +1184,8 @@ class Saddle_Blocks_Abilities {
 		$tree    = Saddle_Blocks_Tree::parse( $post->post_content );
 		$node    = '' !== $address ? Saddle_Blocks_Tree::get( $tree, $address ) : null;
 		if ( ! $node ) {
-			return new WP_Error( 'saddle_bad_address', sprintf( 'No block at address %s.', $address ) );
+			/* translators: %s: block address, such as 0.1. */
+			return new WP_Error( 'saddle_bad_address', sprintf( __( 'No block at address %s.', 'saddle' ), $address ) );
 		}
 
 		$execute = static function () use ( $post, $tree, $address ) {
@@ -1159,8 +1206,13 @@ class Saddle_Blocks_Abilities {
 		};
 
 		$child_count = count( $node['innerBlocks'] );
+		$token       = isset( $input['confirm_token'] ) && is_string( $input['confirm_token'] ) ? trim( $input['confirm_token'] ) : '';
 
-		if ( 0 === $child_count ) {
+		// Leaf: immediate, revision-recoverable, logged. A call that carries a
+		// confirm_token always goes through the gate below, so a retried or
+		// reused confirm is refused instead of removing whatever block has
+		// shifted into the address since.
+		if ( 0 === $child_count && '' === $token ) {
 			$result = $execute();
 			if ( ! is_wp_error( $result ) ) {
 				Saddle_Log::record_action(
@@ -1178,13 +1230,35 @@ class Saddle_Blocks_Abilities {
 			return $result;
 		}
 
+		// The bind stamps the page's content and the block's identity. Addresses
+		// are positional, so a token previewed before another edit is refused
+		// rather than removing whatever now sits at the address.
 		return Saddle_Approval::gate(
 			array(
 				'action'  => 'remove-block',
 				'target'  => $post->ID . ':' . $address,
+				'bind'    => md5( (string) $post->post_content ) . '|' . md5( (string) wp_json_encode( array( $address, (string) $node['blockName'], $child_count ) ) ),
 				'summary' => sprintf(
-					/* translators: 1: block type, 2: child count, 3: address, 4: post ID. */
-					__( 'Remove %1$s and the %2$d blocks inside it at %3$s on post #%4$d. Recoverable from revisions.', 'saddle' ),
+					/* translators: 1: block type, 2: number of blocks inside it, 3: address, 4: post ID. */
+					_n(
+						'Remove %1$s and the %2$d block inside it at %3$s on post #%4$d. Recoverable from revisions.',
+						'Remove %1$s and the %2$d blocks inside it at %3$s on post #%4$d. Recoverable from revisions.',
+						$child_count,
+						'saddle'
+					),
+					(string) $node['blockName'],
+					$child_count,
+					$address,
+					$post->ID
+				),
+				'done'    => sprintf(
+					/* translators: 1: block type, 2: number of blocks inside it, 3: address, 4: post ID. */
+					_n(
+						'Removed %1$s and the %2$d block inside it at %3$s from post #%4$d.',
+						'Removed %1$s and the %2$d blocks inside it at %3$s from post #%4$d.',
+						$child_count,
+						'saddle'
+					),
 					(string) $node['blockName'],
 					$child_count,
 					$address,
@@ -1325,7 +1399,7 @@ class Saddle_Blocks_Abilities {
 	 */
 	private static function edit_guard( array $input ) {
 		$post = get_post( isset( $input['post_id'] ) ? (int) $input['post_id'] : 0 );
-		if ( ! $post || ! in_array( $post->post_type, array( 'post', 'page' ), true ) ) {
+		if ( ! $post || ! in_array( $post->post_type, Saddle_Post_Types::content_types(), true ) ) {
 			return new WP_Error( 'saddle_not_found', __( 'No post or page with that ID.', 'saddle' ), array( 'status' => 404 ) );
 		}
 		if ( ! current_user_can( 'edit_post', $post->ID ) ) {
@@ -1354,7 +1428,8 @@ class Saddle_Blocks_Abilities {
 		} else {
 			$parent_node = Saddle_Blocks_Tree::get( $tree, $parent_address );
 			if ( ! $parent_node ) {
-				return new WP_Error( 'saddle_bad_address', sprintf( 'No block at address %s.', $parent_address ) );
+				/* translators: %s: block address, such as 0.1. */
+				return new WP_Error( 'saddle_bad_address', sprintf( __( 'No block at address %s.', 'saddle' ), $parent_address ) );
 			}
 			$sibling_count = count( $parent_node['innerBlocks'] );
 		}

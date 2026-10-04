@@ -2,9 +2,10 @@
 /**
  * Uninstall cleanup for Saddle.
  *
- * Removes the access-tier option and any leftover approval tokens. Application
- * Passwords are intentionally NOT deleted here — they are core user data the
- * user may want to keep or revoke deliberately.
+ * Removes every option, private post type entry and scheduled event Saddle
+ * created, and the Application Passwords Saddle issued: without Saddle nothing
+ * confines them, and each would open the whole REST API for its user (#319).
+ * A key the owner made by hand is not Saddle's and stays.
  *
  * @package Saddle
  */
@@ -19,6 +20,7 @@ $saddle_options = array(
 	'saddle_user_context',      // Saddle_Context::USER_OPTION.
 	'saddle_disabled_abilities', // Saddle_Capabilities::DISABLED_OPTION.
 	'saddle_drafts_only',       // Saddle_Capabilities::DRAFTS_ONLY_OPTION.
+	'saddle_rehearsal',         // Saddle_Capabilities::REHEARSAL_OPTION.
 	'saddle_paused',            // Saddle_Capabilities::PAUSED_OPTION.
 	'saddle_tier_domain',       // Saddle_Capabilities::TIER_DOMAIN_OPTION.
 	'saddle_enforce_tier_domain', // Saddle_Capabilities::ENFORCE_DOMAIN_OPTION.
@@ -33,25 +35,58 @@ $saddle_options = array(
 	'saddle_oauth_dcr_enabled',       // Saddle_OAuth_Clients::DCR_OPTION.
 	'saddle_oauth_cimd_enabled',      // Saddle_OAuth_Clients::CIMD_OPTION.
 	'saddle_enabled_integrations',    // Saddle_Integrations::APPROVED_OPTION.
+	'saddle_update_runs',             // Saddle_Update_Runner::OPTION.
+	'saddle_connections',             // Saddle_Connections::OPTION.
+	'saddle_mcp_health',              // Saddle_MCP_Diagnostics::HEALTH_OPTION.
+	'saddle_mcp_trace',               // Saddle_MCP_Diagnostics::TRACE_OPTION.
+	'saddle_mcp_trace_until',         // Saddle_MCP_Diagnostics::RECORDING_OPTION.
+	'saddle_dismissed_notices',       // Saddle_Notices::STORE (site-wide dismissals).
+	'saddle_onboarding',              // Saddle_Onboarding::OPTION.
+	'saddle_key_roles',               // Saddle_Access::KEY_ROLES_OPTION.
+	'saddle_access_version',          // Saddle_Access::VERSION_OPTION.
+	'saddle_access_legacy_before',    // Saddle_Access::LEGACY_BEFORE_OPTION.
+	'saddle_access_legacy_tier',      // Saddle_Access::LEGACY_TIER_OPTION.
 );
 foreach ( $saddle_options as $saddle_option ) {
 	delete_option( $saddle_option );
 }
 
-// Per-user data: admin theme preference, credential last-4 hints, and the
-// issued-credential markers scoping keys on.
+// The keys Saddle issued, found through the issued-credential markers, so
+// this runs before those markers are deleted below.
+require_once plugin_dir_path( __FILE__ ) . 'includes/class-saddle-connection.php';
+if ( class_exists( 'Saddle_Connection' ) ) {
+	Saddle_Connection::revoke_issued_keys();
+}
+
+// Per-user data: the admin theme preference older versions stored, dismissed
+// notices, credential last-4 hints, and the issued-credential markers scoping
+// keys on.
 delete_metadata( 'user', 0, 'saddle_admin_theme', '', true );
+delete_metadata( 'user', 0, 'saddle_dismissed_notices', '', true ); // Saddle_Notices::STORE.
+delete_metadata( 'user', 0, 'saddle_ui', '', true ); // Saddle_Onboarding: the tour, once per user.
 delete_metadata( 'user', 0, 'saddle_client_hints', '', true );
 delete_metadata( 'user', 0, 'saddle_issued_credentials', '', true );
 
-// Clear scheduled GC.
+// Saddle's cached reads (the Divi module index, refusal notes and the like)
+// expire on their own, but uninstall leaves nothing behind. Only names that
+// start with saddle_ are touched.
+global $wpdb;
+$wpdb->query( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- One-time cleanup on uninstall; transients have no API to list by prefix.
+	$wpdb->prepare(
+		"DELETE FROM {$wpdb->options} WHERE option_name LIKE %s OR option_name LIKE %s",
+		$wpdb->esc_like( '_transient_saddle_' ) . '%',
+		$wpdb->esc_like( '_transient_timeout_saddle_' ) . '%'
+	)
+);
+
+// Clear scheduled GC, and any update run still queued.
 $saddle_gc_timestamp = wp_next_scheduled( 'saddle_gc_tokens' );
 if ( $saddle_gc_timestamp ) {
 	wp_unschedule_event( $saddle_gc_timestamp, 'saddle_gc_tokens' );
 }
+wp_clear_scheduled_hook( 'saddle_apply_updates' ); // Saddle_Update_Runner::HOOK.
 
 // Remove the managed .htaccess block the connection self-check may have added.
-require_once plugin_dir_path( __FILE__ ) . 'includes/class-saddle-connection.php';
 if ( class_exists( 'Saddle_Connection' ) ) {
 	Saddle_Connection::remove_htaccess_fix();
 }

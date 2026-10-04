@@ -79,6 +79,13 @@ class Saddle_Capabilities {
 	const DRAFTS_ONLY_OPTION = 'saddle_drafts_only';
 
 	/**
+	 * Option key for rehearsal mode. Off by default. When on, every tool that
+	 * could change the site answers with what it would have done and saves
+	 * nothing. See Saddle_Rehearsal.
+	 */
+	const REHEARSAL_OPTION = 'saddle_rehearsal';
+
+	/**
 	 * Tier name => numeric rank. Higher rank = more power.
 	 *
 	 * @var array<string,int>
@@ -118,6 +125,19 @@ class Saddle_Capabilities {
 	}
 
 	/**
+	 * The access level an ability requires, read from the same registry as
+	 * required_cap(): the level its permission closure enforces.
+	 *
+	 * @param string $short_name Ability id without the 'saddle/' prefix.
+	 * @return string Tier name, or '' when nothing is registered under that name.
+	 */
+	public static function required_level( $short_name ) {
+		$key = (string) $short_name;
+
+		return isset( self::$gates[ $key ]['level'] ) ? (string) self::$gates[ $key ]['level'] : '';
+	}
+
+	/**
 	 * Ordered list of valid tier names.
 	 *
 	 * @return string[]
@@ -137,11 +157,13 @@ class Saddle_Capabilities {
 	}
 
 	/**
-	 * The tier the owner configured, ignoring anything about the current caller.
+	 * The legacy site-wide tier (`saddle_access_tier`).
 	 *
-	 * This is the site's setting. Use it when reporting or writing configuration
-	 * — the Permissions screen, the settings endpoint, the clone-domain warning —
-	 * and never for deciding whether a call is allowed.
+	 * Access is per app now ({@see Saddle_Access}). This value is only the
+	 * fallback for a request with no connection (a browser session), the source
+	 * the access migration reads, and what the clone-domain check and the old
+	 * settings endpoint still report. It never decides a connected app's access:
+	 * enforcement and what an agent is told use {@see self::get_tier()}.
 	 *
 	 * @return string
 	 */
@@ -151,23 +173,18 @@ class Saddle_Capabilities {
 	}
 
 	/**
-	 * The tier actually in force for this request.
-	 *
-	 * The site's configured tier, lowered by any ceiling the current credential
-	 * carries. An OAuth access token carries the scope its owner approved on the
-	 * consent screen, so a `saddle:read` token on a `write` site gets read — the
-	 * token can narrow what the site allows, never widen it.
+	 * The tier actually in force for this request: the calling connection's
+	 * role, lowered by any ceiling the credential carries.
 	 *
 	 * The clamp lives here rather than inside {@see self::tier_allows()} on
 	 * purpose. `get_tier()` is also what Saddle reports to the agent through
 	 * `get-site-info` and the system context, and an agent that is told it has
-	 * admin access and then refused tool by tool has been lied to. It should be
-	 * told read, and behave accordingly.
+	 * admin access and then refused tool by tool has been lied to.
 	 *
 	 * @return string
 	 */
 	public static function get_tier() {
-		$tier = self::get_site_tier();
+		$tier = Saddle_Access::role_for( Saddle_Access::current_connection() );
 
 		/**
 		 * Filter a per-request ceiling on the effective access tier.
@@ -275,7 +292,7 @@ class Saddle_Capabilities {
 				if ( $logged_in ) {
 					self::log_denial( $short_name, 'paused' );
 				}
-				return false;
+				return self::refuse( $short_name );
 			}
 
 			if ( ! $logged_in ) {
@@ -284,26 +301,80 @@ class Saddle_Capabilities {
 
 			if ( $cap && ! current_user_can( $cap ) ) {
 				self::log_denial( $short_name, 'capability' );
-				return false;
+				return self::refuse( $short_name );
 			}
 
 			if ( $short_name && ! self::is_ability_enabled( $short_name ) ) {
 				self::log_denial( $short_name, 'disabled' );
-				return false;
+				return self::refuse( $short_name );
 			}
 
 			if ( 'read' !== $level && self::is_domain_enforced() && ! self::domain_matches_recorded() ) {
 				self::log_denial( $short_name, 'domain' );
-				return false;
+				return self::refuse( $short_name );
 			}
 
 			if ( ! self::tier_allows( $level ) ) {
 				self::log_denial( $short_name, 'tier' );
-				return false;
+				return self::refuse( $short_name );
 			}
 
 			return true;
 		};
+	}
+
+	/**
+	 * What a permission closure returns when it refuses (#292).
+	 *
+	 * False, as the closure always returned, for every caller but one: the MCP
+	 * adapter's tools/call. The adapter runs the permission check itself,
+	 * before the call reaches the ability, and answers a bare `false` with
+	 * "Permission denied", which names no gate and sends an agent into a
+	 * retry loop. Given a WP_Error, it passes the message on. So that caller
+	 * gets denial_reason() as a WP_Error.
+	 *
+	 * Everyone else keeps `false`. WP_Ability::execute() turns a WP_Error from
+	 * a permission check into a _doing_it_wrong() notice on every refused call
+	 * and then drops the message anyway, and direct check_permissions()
+	 * callers (Saddle Pro, the test suites) compare the result with false.
+	 *
+	 * @param string|null $short_name Ability id without the 'saddle/' prefix.
+	 * @return false|WP_Error
+	 */
+	private static function refuse( $short_name ) {
+		if ( ! $short_name || ! self::asked_by_mcp_tools() ) {
+			return false;
+		}
+
+		$reason = self::denial_reason( 'saddle/' . $short_name );
+
+		return $reason ? new WP_Error( $reason['code'], $reason['message'], array( 'status' => 403 ) ) : false;
+	}
+
+	/**
+	 * Whether the permission check running now was called by the MCP
+	 * adapter's tool layer: McpTool::check_permission() in the adapter Saddle
+	 * bundles (0.6), ToolsHandler::call_tool() in older ones. Core gives no
+	 * hook that tells this caller apart from WP_Ability::execute(), and the
+	 * adapter is vendored, so it reads the caller of check_permissions() from
+	 * the call stack. Runs only on a refusal, never on an allowed call.
+	 *
+	 * @return bool
+	 */
+	private static function asked_by_mcp_tools() {
+		// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_debug_backtrace -- Reads which class called check_permissions(); nothing is printed or logged.
+		$frames = debug_backtrace( DEBUG_BACKTRACE_IGNORE_ARGS, 12 );
+		$last   = count( $frames ) - 1;
+
+		for ( $i = 0; $i < $last; $i++ ) {
+			if ( isset( $frames[ $i ]['class'] ) && 'check_permissions' === $frames[ $i ]['function'] && is_a( $frames[ $i ]['class'], 'WP_Ability', true ) ) {
+				$caller = isset( $frames[ $i + 1 ]['class'] ) ? ltrim( (string) $frames[ $i + 1 ]['class'], '\\' ) : '';
+
+				return in_array( $caller, array( 'WP\\MCP\\Domain\\Tools\\McpTool', 'WP\\MCP\\Handlers\\Tools\\ToolsHandler' ), true );
+			}
+		}
+
+		return false;
 	}
 
 	/**
@@ -327,6 +398,11 @@ class Saddle_Capabilities {
 			return false;
 		}
 
+		// Pause is deliberately not checked here, so a paused site still lists
+		// every tool (#217). permission() refuses each call with the pause as
+		// the reason, and the initialize instructions say Saddle is paused.
+		// Emptying tools/list would leave ChatGPT's frozen list stale on resume.
+
 		// Resolve the ability FIRST. wp_get_abilities() is what lazily fires
 		// wp_abilities_api_init, and required_cap()'s registry is filled by
 		// permission() as each ability registers — read it any earlier and the
@@ -347,6 +423,11 @@ class Saddle_Capabilities {
 			return false;
 		}
 
+		// A tool of an outside account the owner has not set up is not offered.
+		if ( class_exists( 'Saddle_Services' ) && ! Saddle_Services::has_tools_available( $short ) ) {
+			return false;
+		}
+
 		$meta     = $ability->get_meta();
 		$required = isset( $meta['saddle']['tier'] ) ? (string) $meta['saddle']['tier'] : '';
 
@@ -361,13 +442,14 @@ class Saddle_Capabilities {
 	 * split by what is withholding them — for telling an agent (and the owner)
 	 * what raising the access level would unlock.
 	 *
-	 * @return array{tier:int,disabled:int,capability:int,visible:int,total:int}
+	 * @return array{tier:int,disabled:int,capability:int,service:int,visible:int,total:int}
 	 */
 	public static function hidden_tool_counts() {
 		$counts = array(
 			'tier'       => 0,
 			'disabled'   => 0,
 			'capability' => 0,
+			'service'    => 0,
 			'visible'    => 0,
 			'total'      => 0,
 		);
@@ -395,6 +477,10 @@ class Saddle_Capabilities {
 				++$counts['capability'];
 			} elseif ( ! self::is_ability_enabled( $short ) ) {
 				++$counts['disabled'];
+			} elseif ( class_exists( 'Saddle_Services' ) && ! Saddle_Services::has_tools_available( $short ) ) {
+				// An account the owner has not set up; the Services section of
+				// the context says so, so it is not a shortfall of access.
+				++$counts['service'];
 			} else {
 				++$counts['tier'];
 			}
@@ -427,14 +513,14 @@ class Saddle_Capabilities {
 		if ( self::is_paused() ) {
 			return array(
 				'code'    => 'saddle_paused',
-				'message' => __( 'The site owner has paused all AI access — every tool is refused until they resume it from Saddle → Settings. Do not retry; tell the user Saddle is paused.', 'saddle' ),
+				'message' => __( 'The site owner has paused all AI access — every tool is refused until they resume it from the AI switch at the top of any Saddle page. Do not retry; tell the user Saddle is paused.', 'saddle' ),
 			);
 		}
 
 		if ( ! is_user_logged_in() ) {
 			return array(
 				'code'    => 'saddle_not_authenticated',
-				'message' => __( 'The request is not authenticated. Reconnect the app from Saddle → Connections to issue a fresh sign-in key.', 'saddle' ),
+				'message' => __( 'The request is not authenticated. Reconnect the app from Saddle → AI apps to issue a fresh sign-in key.', 'saddle' ),
 			);
 		}
 
@@ -460,10 +546,39 @@ class Saddle_Capabilities {
 				'code'    => 'saddle_tool_disabled',
 				'message' => sprintf(
 					/* translators: %s: tool name. */
-					__( 'The site owner turned the "%s" tool off individually (Saddle → Permissions). Other tools still work — do not retry this one; tell the user it is disabled.', 'saddle' ),
+					__( 'The site owner turned the "%s" tool off individually (Saddle → Settings). Other tools still work — do not retry this one; tell the user it is disabled.', 'saddle' ),
 					$short
 				),
 			);
+		}
+
+		if ( class_exists( 'Saddle_Services' ) ) {
+			$account = Saddle_Services::unavailable_account( $short );
+			if ( '' !== $account ) {
+				// Name the access level too when it also falls short, so the
+				// owner fixes both at once instead of meeting them in turn.
+				$level = $gate ? (string) $gate['level'] : '';
+				if ( '' !== $level && ! self::tier_allows( $level ) ) {
+					return array(
+						'code'    => 'saddle_service_not_set_up',
+						'message' => sprintf(
+							/* translators: 1: service name, such as Unsplash, 2: required access level, 3: this app's access level. */
+							__( '%1$s is not set up, and this tool also needs the "%2$s" access level, but this app only has "%3$s" access. Ask the owner to add a key under Saddle → Services and to change this app\'s access on Saddle → AI apps. Do not retry until they have.', 'saddle' ),
+							$account,
+							$level,
+							self::get_tier()
+						),
+					);
+				}
+				return array(
+					'code'    => 'saddle_service_not_set_up',
+					'message' => sprintf(
+						/* translators: %s: service name, such as Unsplash. */
+						__( '%s is not set up. Ask the owner to add a key under Saddle → Services. Do not retry until they have.', 'saddle' ),
+						$account
+					),
+				);
+			}
 		}
 
 		$required = $gate ? (string) $gate['level'] : '';
@@ -482,33 +597,16 @@ class Saddle_Capabilities {
 		if ( 'read' !== $required && '' !== $required && self::is_domain_enforced() && ! self::domain_matches_recorded() ) {
 			return array(
 				'code'    => 'saddle_domain_drift',
-				'message' => __( 'This site\'s domain changed since write access was granted, and the owner has domain enforcement on — write tools are refused until they re-confirm the access level (Saddle → Permissions). Do not retry; tell the user.', 'saddle' ),
+				'message' => __( 'This site\'s domain changed since write access was granted, and the owner has domain enforcement on — write tools are refused until they re-confirm this app\'s access on Saddle → AI apps (or turn the domain check off in Saddle → Settings). Do not retry; tell the user.', 'saddle' ),
 			);
 		}
 
 		if ( '' !== $required && ! self::tier_allows( $required ) ) {
-			// The site allows this, but the credential in hand doesn't — the
-			// app was granted a narrower scope when it was authorized. That is
-			// a different problem with a different fix, and an agent told
-			// "raise the site's access level" would be sending the user to the
-			// wrong screen entirely.
-			if ( self::rank( $required ) <= self::rank( self::get_site_tier() ) ) {
-				return array(
-					'code'    => 'saddle_insufficient_scope',
-					'message' => sprintf(
-						/* translators: 1: required access level, 2: level granted to this connection. */
-						__( 'This site allows the "%1$s" access level, but the app you are connected through was only granted "%2$s" when it was authorized. Do not retry — ask the user to reconnect the app and approve the higher level.', 'saddle' ),
-						$required,
-						self::get_tier()
-					),
-				);
-			}
-
 			return array(
 				'code'    => 'saddle_tier_denied',
 				'message' => sprintf(
 					/* translators: 1: required access level, 2: current access level. */
-					__( 'This tool needs the "%1$s" access level, but this site allows "%2$s". Only the site owner can raise it (Saddle → Permissions). Do not retry — ask the user to change the level if they want this done.', 'saddle' ),
+					__( 'This tool needs the "%1$s" access level, but this app only has "%2$s" access. Only the site owner can change it, on Saddle → AI apps. Do not retry — ask the user to change this app\'s access if they want this done.', 'saddle' ),
 					$required,
 					self::get_tier()
 				),
@@ -549,7 +647,7 @@ class Saddle_Capabilities {
 		switch ( $reason ) {
 			case 'paused':
 				/* translators: %s: tool name. */
-				$summary = sprintf( __( 'Blocked: Saddle is paused — "%s" was refused.', 'saddle' ), $tool );
+				$summary = sprintf( __( 'Blocked: Saddle is paused, so "%s" was refused.', 'saddle' ), $tool );
 				break;
 			case 'capability':
 				/* translators: %s: tool name. */
@@ -561,7 +659,7 @@ class Saddle_Capabilities {
 				break;
 			case 'domain':
 				/* translators: %s: tool name. */
-				$summary = sprintf( __( 'Blocked: the site domain changed since write access was granted — "%s" is refused until the access level is re-confirmed.', 'saddle' ), $tool );
+				$summary = sprintf( __( 'Blocked: the site domain changed after write access was granted. "%s" is refused until the access level is confirmed again.', 'saddle' ), $tool );
 				break;
 			case 'tier':
 			default:
@@ -640,6 +738,26 @@ class Saddle_Capabilities {
 	}
 
 	/**
+	 * Whether rehearsal mode is on (see REHEARSAL_OPTION). Read fresh every
+	 * call: it decides whether a write lands.
+	 *
+	 * @return bool
+	 */
+	public static function is_rehearsal() {
+		return (bool) get_option( self::REHEARSAL_OPTION, false );
+	}
+
+	/**
+	 * Turn rehearsal mode on or off.
+	 *
+	 * @param bool $on Whether write tools should rehearse instead of saving.
+	 * @return bool
+	 */
+	public static function set_rehearsal( $on ) {
+		return update_option( self::REHEARSAL_OPTION, (bool) $on );
+	}
+
+	/**
 	 * The site's current hostname, for comparison against the recorded one.
 	 *
 	 * @return string
@@ -674,7 +792,10 @@ class Saddle_Capabilities {
 	 * @return bool
 	 */
 	public static function domain_matches_recorded() {
-		if ( ! in_array( self::get_site_tier(), array( 'write', 'admin' ), true ) ) {
+		$elevated = '' === Saddle_Access::current_connection()
+			? Saddle_Access::elevated_anywhere()
+			: 'read' !== self::get_tier();
+		if ( ! $elevated ) {
 			return true;
 		}
 		$recorded = self::recorded_tier_domain();
@@ -715,7 +836,16 @@ class Saddle_Capabilities {
 	 * @return string[] The sanitized, stored value.
 	 */
 	public static function set_disabled_abilities( array $short_names ) {
-		$clean = array_values( array_unique( array_map( 'sanitize_key', $short_names ) ) );
+		// Accept "saddle/list-posts" as well as "list-posts": sanitize_key()
+		// would otherwise strip the slash and save "saddlelist-posts", a name
+		// that turns nothing off.
+		$short_names = array_map(
+			static function ( $name ) {
+				return preg_replace( '#^saddle/#', '', (string) $name );
+			},
+			$short_names
+		);
+		$clean       = array_values( array_unique( array_map( 'sanitize_key', $short_names ) ) );
 		update_option( self::DISABLED_OPTION, $clean );
 		return $clean;
 	}

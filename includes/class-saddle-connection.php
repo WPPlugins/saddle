@@ -43,6 +43,77 @@ class Saddle_Connection {
 	const ISSUED_META = 'saddle_issued_credentials';
 
 	/**
+	 * The request a tool is dispatching in-process right now, if any.
+	 *
+	 * @var WP_REST_Request|null
+	 */
+	private static $internal_request = null;
+
+	/**
+	 * Dispatch a REST request that a tool built itself, as the current user.
+	 *
+	 * A Saddle-issued key is confined to the MCP route, so a tool that saves
+	 * through one of core's routes (the templates controller, say) would be
+	 * refused by scope_credentials() although the agent never named that
+	 * route. Only this exact request object passes, only while this call
+	 * runs: not a request it triggers, and not one the agent sends. The
+	 * route's own permission_callback still runs as the current user, after
+	 * the tool's tier and gate. The route must be fixed in code; never build
+	 * it from agent input beyond an id that was already looked up.
+	 *
+	 * @param WP_REST_Request $request A request the calling tool built.
+	 * @return WP_REST_Response
+	 */
+	public static function dispatch_internal( WP_REST_Request $request ) {
+		$previous               = self::$internal_request;
+		self::$internal_request = $request;
+		try {
+			return rest_do_request( $request );
+		} finally {
+			self::$internal_request = $previous;
+		}
+	}
+
+	/**
+	 * Delete every key Saddle issued, for every user.
+	 *
+	 * While Saddle runs, scope_credentials() confines its keys to the MCP
+	 * route. Once Saddle is deactivated or deleted nothing does, and each key
+	 * is a full Application Password for its user across the whole REST API,
+	 * with no access level, pause, gate or log (#319). So the keys go with
+	 * Saddle: on deactivation and on uninstall. A key the owner made by hand
+	 * is not Saddle's and stays. Runs without the rest of Saddle loaded, from
+	 * uninstall.php.
+	 *
+	 * @return int How many keys were deleted.
+	 */
+	public static function revoke_issued_keys() {
+		if ( ! class_exists( 'WP_Application_Passwords' ) ) {
+			return 0;
+		}
+
+		$users = get_users(
+			array(
+				'meta_key' => WP_Application_Passwords::USERMETA_KEY_APPLICATION_PASSWORDS, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key -- Once, on deactivation or uninstall.
+				'fields'   => 'ID',
+			)
+		);
+
+		$deleted = 0;
+		foreach ( $users as $user_id ) {
+			foreach ( WP_Application_Passwords::get_user_application_passwords( (int) $user_id ) as $item ) {
+				if ( self::is_saddle_issued( (int) $user_id, (string) $item['uuid'] )
+					&& true === WP_Application_Passwords::delete_application_password( (int) $user_id, (string) $item['uuid'] ) ) {
+					++$deleted;
+				}
+			}
+			delete_user_meta( (int) $user_id, self::ISSUED_META );
+		}
+
+		return $deleted;
+	}
+
+	/**
 	 * Scope Saddle-issued credentials to Saddle's own REST surface.
 	 *
 	 * A core Application Password authenticates the ENTIRE REST API as its
@@ -70,6 +141,11 @@ class Saddle_Connection {
 	public static function scope_credentials( $response, $handler, $request ) {
 		if ( null !== $response ) {
 			return $response; // Another callback already decided this request.
+		}
+
+		// The one request a tool is dispatching itself (see dispatch_internal()).
+		if ( null !== self::$internal_request && $request === self::$internal_request ) {
+			return $response;
 		}
 
 		/**
@@ -361,11 +437,27 @@ class Saddle_Connection {
 	 * a header problem. Scoped to Saddle's own endpoint so no other REST auth error
 	 * is touched.
 	 *
+	 * Core decides a key on `determine_current_user` but only returns the
+	 * rejection from this filter at priority 90
+	 * (`rest_application_password_check_errors`). This runs at 20, so a
+	 * rejected key arrives here as null. Reading core's pending result from
+	 * `$wp_rest_application_password_status` is what lets the relabel happen
+	 * at all; it never did before, with or without WooCommerce, whose own
+	 * callbacks at 10, 15 and 20 hand the value on for routes outside `wc/`.
+	 *
 	 * @param WP_Error|null|true $errors Current authentication result.
 	 * @return WP_Error|null|true
 	 */
 	public static function explain_auth_error( $errors ) {
-		if ( ! is_wp_error( $errors ) ) {
+		$rejected = $errors;
+		$status   = 0;
+		if ( null === $errors && isset( $GLOBALS['wp_rest_application_password_status'] ) && is_wp_error( $GLOBALS['wp_rest_application_password_status'] ) ) {
+			// Core's own check turns this into a 401 at priority 90.
+			$rejected = $GLOBALS['wp_rest_application_password_status'];
+			$status   = 401;
+		}
+
+		if ( ! is_wp_error( $rejected ) ) {
 			return $errors;
 		}
 		// Only Basic reaches this hook as a core error — core's authenticator owns
@@ -375,8 +467,10 @@ class Saddle_Connection {
 			return $errors;
 		}
 
-		$data   = $errors->get_error_data();
-		$status = is_array( $data ) && isset( $data['status'] ) ? (int) $data['status'] : (int) $data;
+		if ( ! $status ) {
+			$data   = $rejected->get_error_data();
+			$status = is_array( $data ) && isset( $data['status'] ) ? (int) $data['status'] : (int) $data;
+		}
 		if ( 401 !== $status && 403 !== $status ) {
 			return $errors;
 		}
@@ -585,12 +679,13 @@ class Saddle_Connection {
 	 * Loopback probe: which credential-bearing headers survive the trip to our
 	 * own REST endpoint on this server?
 	 *
-	 * One request answers both questions, because the loopback leaves and
-	 * re-enters through the same edge a browser does and so meets the same
-	 * stripping rules. Neither header carries a real credential — the probe
-	 * reports only whether they arrived.
+	 * The loopback leaves and re-enters through the same edge a browser does,
+	 * so it meets the same stripping rules. No header carries a real
+	 * credential — the probe reports only whether each arrived.
 	 *
-	 * Two requests, not one, because **the schemes fail independently** and
+	 * Three requests: Basic, Bearer, and the nonce on its own (see
+	 * {@see self::nonce_verdict()} for why the nonce cannot ride along).
+	 * Basic and Bearer are separate because **the schemes fail independently** and
 	 * Saddle has a client population on each. Basic is the scheme that survives
 	 * where others do not: Apache and LiteSpeed consume an RFC 7617 header
 	 * natively into `PHP_AUTH_USER`, so it reaches PHP even on setups that never
@@ -609,19 +704,26 @@ class Saddle_Connection {
 			'nonce'  => 'unknown',
 		);
 
+		// Each header travels on its own request. The Authorization probes carry
+		// no nonce: core verifies ANY X-WP-Nonce on an anonymous REST request and
+		// refuses a fake one with 403 before the route runs, which made both of
+		// these read "unknown" on every real site from 2026-08-02 until #237.
 		// phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode -- building a standard RFC 7617 Basic header for the loopback probe.
-		$basic = self::probe_once( 'Basic ' . base64_encode( 'saddle-probe:x' ) );
+		$basic = self::probe_once( array( 'Authorization' => 'Basic ' . base64_encode( 'saddle-probe:x' ) ) );
 		if ( null === $basic ) {
 			return $unknown;
 		}
 
 		// Neither value is a credential. Nothing on the other end reads them —
 		// the probe route reports only that a header arrived and of what shape.
-		$bearer = self::probe_once( 'Bearer saddle-probe' );
+		$bearer = self::probe_once( array( 'Authorization' => 'Bearer saddle-probe' ) );
+
+		// Not a real nonce and never verified by Saddle; core is what reads it.
+		$nonce = self::probe_once( array( 'X-WP-Nonce' => 'saddle-probe' ) );
 
 		return array(
 			'auth'   => array_key_exists( 'received', $basic ) ? ( ! empty( $basic['received'] ) ? 'ok' : 'stripped' ) : 'unknown',
-			'nonce'  => array_key_exists( 'nonce_header', $basic ) ? ( ! empty( $basic['nonce_header'] ) ? 'ok' : 'stripped' ) : 'unknown',
+			'nonce'  => self::nonce_verdict( $nonce ),
 			// Judged on the SCHEME that arrived, not merely on arrival. A host
 			// that rewrites an unrecognised Authorization header into something
 			// else would otherwise pass a test it should fail.
@@ -632,12 +734,37 @@ class Saddle_Connection {
 	}
 
 	/**
-	 * One loopback request to the probe route, carrying one Authorization header.
+	 * Read the nonce probe's reply.
 	 *
-	 * @param string $authorization Header value to send. Never a real credential.
+	 * Core's own refusal is the answer: rest_cookie_check_errors() verifies
+	 * any X-WP-Nonce that reaches PHP on an anonymous request, and a fake one
+	 * comes back as `rest_cookie_invalid_nonce`, which proves the header
+	 * arrived. When the route runs instead, core saw no nonce, and the route
+	 * says so with `nonce_header`.
+	 *
+	 * @param array|null $body Decoded probe reply.
+	 * @return string 'ok' | 'stripped' | 'unknown'
+	 */
+	private static function nonce_verdict( $body ) {
+		if ( ! is_array( $body ) ) {
+			return 'unknown';
+		}
+		if ( isset( $body['code'] ) && 'rest_cookie_invalid_nonce' === $body['code'] ) {
+			return 'ok';
+		}
+		if ( array_key_exists( 'nonce_header', $body ) ) {
+			return ! empty( $body['nonce_header'] ) ? 'ok' : 'stripped';
+		}
+		return 'unknown';
+	}
+
+	/**
+	 * One loopback request to the probe route, carrying the headers under test.
+	 *
+	 * @param array $headers Headers to send. Never a real credential.
 	 * @return array|null Decoded probe response, or null when the loopback failed.
 	 */
-	private static function probe_once( $authorization ) {
+	private static function probe_once( array $headers ) {
 		$resp = wp_remote_get(
 			rest_url( Saddle_REST_Admin::REST_NAMESPACE . '/auth-probe' ),
 			array(
@@ -648,11 +775,7 @@ class Saddle_Connection {
 				'sslverify'   => false,
 				'redirection' => 0,
 				'cookies'     => array(),
-				'headers'     => array(
-					'Authorization' => $authorization,
-					// Not a real nonce and never verified against anything.
-					'X-WP-Nonce'    => 'saddle-probe',
-				),
+				'headers'     => $headers,
 			)
 		);
 

@@ -1,144 +1,210 @@
 /**
- * Connect wizard — one step at a time, one thing to do per step.
+ * The connect step, in two places.
  *
- * Pick your app → copy one ready-made setup → watch it connect, live.
+ * - **The welcome** (`embedded`, #269): first run has already asked which
+ *   AI. This shows that app's setup inside Saddle's message: the address,
+ *   or a key made the moment the step opens, the one-click links, and the
+ *   waiting line FirstRun draws (`renderWaiting`). It never asks for the app
+ *   again (S7): an error or an older key for the app shows its own choice,
+ *   and Back returns to the app chips.
+ * - **The key setup's own address** (`&key=<app>` on AI apps): the same
+ *   steps as the Connect an app drawer, on the page, so both look alike.
+ *   AI apps itself makes keys inside the drawer.
  *
- * The credential is created server-side the moment an app is picked (core
- * Application Passwords, no Authorize-screen round-trip, secret never in a
- * URL) and dropped straight into the app's config, so there is no password to
- * save, carry, or lose. If the user backs out before copying anything, the
- * just-created credential is quietly revoked — no orphan keys.
+ * Two paths, and the welcome leads with the address whenever the site can
+ * turn sign-in on (`connectPath`):
  *
- * OAuth apps (ChatGPT) are the exception on both counts: no Application
- * Password is minted (ChatGPT's connector form has no field for one — it
- * signs in through Saddle's consent screen), the wizard surfaces the
- * off-by-default sign-in switch with a one-click enable, and "listening"
- * watches the OAuth connections list instead of a key's last_used.
+ * - **Address.** The app gets the site's MCP address and nothing else. It
+ *   registers itself with Saddle's sign-in server, opens the owner's browser,
+ *   and the owner approves it on Saddle's consent screen. No key is minted.
+ * - **Key.** The credential is created server-side (core Application
+ *   Passwords, secret never in a URL) and dropped straight into the app's
+ *   config. A key nobody copied is deleted when the owner leaves, even by a
+ *   reload (`useKeyMaker`). The fallback for apps and sites that can't sign
+ *   in, and the only way to Claude on a site on this computer.
+ *
+ * Sign-in is off by default on purpose. The welcome surfaces the switch with
+ * a labelled, one-click enable; it never flips it on its own.
  */
-import { useState, useEffect, useRef, useCallback } from '@wordpress/element';
+import { useState, useEffect, useRef } from '@wordpress/element';
 import {
 	Button,
 	Notice,
 	Spinner,
-	Steps,
-	CardRadioGroup,
 	CodeBlock,
-	Snippet,
-	LiveIndicator,
 	CalloutCard,
 	useCopy,
 } from '@plugpress/ui';
 import { __, sprintf } from '@wordpress/i18n';
-import { api, saddleData, levelFor } from '../api';
-import ConnectionHealth from './ConnectionHealth';
-import { AppLogo, appKeyFromLabel } from './icons';
+import { api, saddleData } from '../api';
+import SectionHeader from './SectionHeader';
+import SelfCheck from './SelfCheck';
+import ConnectApps, { useKeyMaker } from './ConnectApps';
+import { useOauthSettings } from './SignInCard';
+import { appKeyFromLabel } from './icons';
 import {
 	APPS,
+	IS_LOCAL,
 	buildConfig,
-	buildGuideConfig,
-	MCP_URL,
-	HELLO_PROMPT,
+	connectPath,
+	howFor,
+	installLinks,
+	unreachableHere,
 } from '../connect-apps';
 
-const IS_LOCAL = /(?:localhost|127\.0\.0\.1|\.test|\.local)(?::|\/|$)/i.test(
-	MCP_URL
-);
+/**
+ * @param {Object}  props
+ * @param {boolean} props.embedded The welcome's connect step; otherwise the
+ *                                 key setup's own address on AI apps.
+ */
+export default function ConnectWizard( props ) {
+	return props.embedded ? (
+		<WelcomeConnect { ...props } />
+	) : (
+		<KeyPage { ...props } />
+	);
+}
 
-// How long we listen before offering troubleshooting, in seconds.
-const PATIENCE = 45;
+/**
+ * `&key=<app>`: the Connect an app drawer's steps, on the page, starting
+ * with a key for that app.
+ *
+ * @param {Object}   props
+ * @param {string}   props.initialApp       The app a key is for, or null.
+ * @param {Function} props.onExit           Back to the list of apps.
+ * @param {Function} props.onClientsChanged Reloads the keys.
+ */
+function KeyPage( { initialApp = null, onExit, onClientsChanged } ) {
+	const { oauth } = useOauthSettings();
+	return (
+		<section className="saddle-stack saddle-connect-page">
+			<SectionHeader
+				title={ __( 'Connect an app', 'saddle' ) }
+				actions={
+					<Button
+						variant="secondary"
+						size="sm"
+						onClick={ () => onExit() }
+					>
+						{ __( 'Done', 'saddle' ) }
+					</Button>
+				}
+			/>
+			<ConnectApps
+				oauth={ oauth }
+				initialApp={ initialApp }
+				startWithKey
+				onConnected={ onClientsChanged }
+			/>
+		</section>
+	);
+}
 
-const STEPS = [
-	{ label: __( 'Choose app', 'saddle' ) },
-	{ label: __( 'Paste setup', 'saddle' ) },
-	{ label: __( 'Say hello', 'saddle' ) },
-];
-
-export default function ConnectWizard( {
-	tier,
+/**
+ * The welcome's connect step.
+ *
+ * @param {Object}   props
+ * @param {Array}    props.clients          Keys (GET /clients), for an older
+ *                                          key for the same app.
+ * @param {Function} props.onExit           Skip the welcome.
+ * @param {Function} props.onClientsChanged Reloads the keys.
+ * @param {Function} props.onConnected      Called with the app once it
+ *                                          connects.
+ * @param {string}   props.presetApp        The app first run chose.
+ * @param {Function} props.renderWaiting    Draws the waiting line and calls
+ *                                          `connected()` when it sees the
+ *                                          app, and `onSlow()` once the wait
+ *                                          has run long, which shows the
+ *                                          checks. Gets `{ app, appLabel,
+ *                                          keyId, connected, onSlow }`.
+ * @param {Function} props.onBack           Back to the app choice.
+ */
+function WelcomeConnect( {
 	clients = [],
 	onExit,
 	onClientsChanged,
+	onConnected,
+	presetApp = null,
+	renderWaiting = null,
+	onBack = null,
 } ) {
-	const [ step, setStep ] = useState( 0 ); // 0 pick, 1 setup, 2 hello, 3 done
+	const [ step, setStep ] = useState( 0 ); // 0 getting ready, 1 setup, 3 connected
 	const [ app, setApp ] = useState( null );
-	const [ creating, setCreating ] = useState( null ); // app key mid-create
-	const [ cred, setCred ] = useState( null ); // { uuid, password, label }
-	const [ error, setError ] = useState( null );
-	// A picked app that already has a connection — the replace/add choice is
-	// rendered instead of silently stacking "Claude Code 2".
+	// A picked app that already has a key: replace it or add another,
+	// instead of silently stacking "Claude Code 2".
 	const [ duplicateOf, setDuplicateOf ] = useState( null ); // { key, existing }
-	// The gate for "I've pasted it": the setup must have been copied at least
-	// once. Also what decides whether backing out revokes the fresh credential.
-	const [ everCopied, setEverCopied ] = useState( false );
 	const { copied: configCopied, copy: copyConfig } = useCopy();
 	const [ patienceUp, setPatienceUp ] = useState( false );
-	const level = levelFor( tier );
+	const keys = useKeyMaker( onClientsChanged );
+	const cred = keys.made;
 
-	const activeApp = APPS.find( ( a ) => a.key === app );
-	const isOauthApp = 'oauth' === activeApp?.auth;
-
-	// Live OAuth server state for oauth apps — fetched fresh (saddleData.oauth
-	// is a page-load snapshot and the whole point here is flipping it on).
+	// Live sign-in server state, fetched fresh on mount (saddleData.oauth is
+	// a page-load snapshot and the whole point here is flipping it on).
 	const [ oauthState, setOauthState ] = useState( null );
 	const [ enablingOauth, setEnablingOauth ] = useState( false );
 	const [ oauthError, setOauthError ] = useState( null );
+	// Whether the sign-in state has arrived (or failed): the app is set up
+	// only then, because the path it takes depends on it.
+	const [ oauthSettled, setOauthSettled ] = useState( false );
 
-	/* ----- create the credential the moment an app is picked ----- */
+	// Which path the owner prefers this session. null = not chosen: follow
+	// `connectPath`. "Use a key instead" and "Use the address instead" set it.
+	const [ preferAddress, setPreferAddress ] = useState( null );
+
+	const modeFor = ( meta, prefer = preferAddress ) =>
+		connectPath( meta || null, {
+			signIn: oauthState,
+			offer: true,
+			local: IS_LOCAL,
+			prefer,
+		} );
+
+	const activeApp = APPS.find( ( a ) => a.key === app );
+	const mode = modeFor( activeApp );
+	const byAddress = 'address' === mode;
+	const unreachable = unreachableHere( activeApp, IS_LOCAL );
+
+	useEffect( () => {
+		let alive = true;
+		api( 'oauth-settings' )
+			.then( ( res ) => alive && setOauthState( res ) )
+			.catch( () => {} )
+			.finally( () => alive && setOauthSettled( true ) );
+		return () => {
+			alive = false;
+		};
+	}, [] );
+
+	/* ----- the key, made the moment the app's key setup opens ----- */
 
 	const adopt = ( key ) => ( res ) => {
-		setApp( key );
-		setCred( res );
-		setDuplicateOf( null );
-		discardedRef.current = false; // fresh credential, fresh cleanup slate
-		setStep( 1 );
-		if ( onClientsChanged ) {
-			onClientsChanged();
+		if ( res ) {
+			setApp( key );
+			setDuplicateOf( null );
+			setStep( 1 );
 		}
 	};
 
 	const createFresh = ( key ) => {
 		const chosen = APPS.find( ( a ) => a.key === key );
-		setCreating( key );
-		setError( null );
-		api( 'clients', {
-			method: 'POST',
-			data: { name: chosen.label },
-		} )
-			.then( adopt( key ) )
-			.catch( ( e ) => setError( e.message ) )
-			.finally( () => setCreating( null ) );
+		keys.make( chosen.label ).then( adopt( key ) );
 	};
 
-	// Rotate the existing connection's key in place: the old key stops working
-	// the moment the new one is issued, so no stale credential lingers.
+	// Rotate the older key in place: it stops working the moment the new one
+	// is issued, so no stale credential lingers.
 	const replaceExisting = () => {
 		const { key, existing } = duplicateOf;
-		setCreating( key );
-		setError( null );
-		api( `clients/${ existing.uuid }/rotate`, { method: 'POST' } )
-			.then( adopt( key ) )
-			.catch( ( e ) => setError( e.message ) )
-			.finally( () => setCreating( null ) );
+		keys.replace( existing.uuid ).then( adopt( key ) );
 	};
 
-	const pick = ( key ) => {
-		// OAuth apps never use a pasted key — ChatGPT signs in through
-		// Saddle's consent screen — so minting an Application Password here
-		// would only leave an unused credential on the account.
-		const chosen = APPS.find( ( a ) => a.key === key );
-		if ( 'oauth' === chosen?.auth ) {
-			setApp( key );
-			setCred( null );
-			setDuplicateOf( null );
-			setStep( 1 );
-			return;
-		}
-
-		// Same app already connected? Offer replace-vs-add instead of quietly
-		// creating a look-alike ("Claude Code 2") nobody remembers issuing.
+	const pickByKey = ( key ) => {
 		if ( 'other' !== key ) {
 			const existing = clients
-				.filter( ( c ) => appKeyFromLabel( c.label || c.name ) === key )
+				.filter(
+					( c ) =>
+						c.uuid !== keys.stale &&
+						appKeyFromLabel( c.label || c.name ) === key
+				)
 				.sort( ( a, b ) => ( b.created || 0 ) - ( a.created || 0 ) );
 			if ( existing.length ) {
 				setDuplicateOf( { key, existing: existing[ 0 ] } );
@@ -148,98 +214,99 @@ export default function ConnectWizard( {
 		createFresh( key );
 	};
 
-	/* ----- leaving: never strand an orphan credential ----- */
-
-	// Latest values for the unmount cleanup below — a cleanup closure only
-	// sees its render's state, so it reads these refs instead.
-	const credRef = useRef( null );
-	const everCopiedRef = useRef( false );
-	const discardedRef = useRef( false );
-	credRef.current = cred;
-	everCopiedRef.current = everCopied;
-
-	const discardIfUntouched = useCallback( () => {
-		// Nothing was copied anywhere, so the credential can't be in use —
-		// remove it rather than leaving a mystery key on the account.
-		if ( cred && ! everCopied ) {
-			discardedRef.current = true;
-			api( `clients/${ cred.uuid }`, { method: 'DELETE' } )
-				.then( () => onClientsChanged && onClientsChanged() )
-				.catch( () => {} );
-			return true;
+	const pick = ( key ) => {
+		const chosen = APPS.find( ( a ) => a.key === key );
+		// The address path mints nothing: the app signs in through Saddle's
+		// consent screen, and a key would only be an unused credential.
+		if ( 'address' === modeFor( chosen ) ) {
+			setApp( key );
+			setDuplicateOf( null );
+			setStep( 1 );
+			return;
 		}
-		return false;
-	}, [ cred, everCopied, onClientsChanged ] );
+		pickByKey( key );
+	};
 
-	// Browser-back / hash navigation unmounts the wizard without running the
-	// Cancel/Back handlers — clean up the never-copied credential here too.
+	// Open the chosen app's setup once the sign-in state is known.
+	const presetDone = useRef( false );
 	useEffect( () => {
-		return () => {
-			if (
-				credRef.current &&
-				! everCopiedRef.current &&
-				! discardedRef.current
-			) {
-				api( `clients/${ credRef.current.uuid }`, {
-					method: 'DELETE',
-				} ).catch( () => {} );
-			}
-		};
-	}, [] );
+		if (
+			presetApp &&
+			oauthSettled &&
+			! presetDone.current &&
+			APPS.some( ( a ) => a.key === presetApp )
+		) {
+			presetDone.current = true;
+			pick( presetApp );
+		}
+		// eslint-disable-next-line react-hooks/exhaustive-deps -- once, when sign-in state is known.
+	}, [ presetApp, oauthSettled ] );
 
-	const exit = ( connected ) => {
-		const discarded = discardIfUntouched();
-		onExit( { connected: !! connected, kept: !! cred && ! discarded } );
+	/* ----- leaving ----- */
+
+	const exit = () => {
+		keys.discard();
+		onExit();
 	};
 
 	const backToPick = () => {
-		discardIfUntouched();
-		setCred( null );
+		keys.discard();
 		setApp( null );
-		setEverCopied( false );
+		setDuplicateOf( null );
 		setStep( 0 );
+		if ( onBack ) {
+			onBack();
+		}
 	};
 
-	/* ----- OAuth apps: live server state + a consent-list baseline ----- */
-
-	// Snapshot of the OAuth connections BEFORE this attempt, so the poll below
-	// can tell a fresh consent (new grant id) or fresh activity (a last_used
-	// newer than anything in the snapshot) from what was already there. Server
-	// timestamps only — never compared against the browser clock.
-	const oauthBaselineRef = useRef( null );
-
-	const snapshotConnections = ( rows ) => ( {
-		ids: new Set( ( rows || [] ).map( ( r ) => r.id ) ),
-		maxLastUsed: Math.max(
-			0,
-			...( rows || [] ).map( ( r ) =>
-				Math.max( r.last_used || 0, r.created || 0 )
-			)
-		),
-	} );
+	// The waiting line saw the app.
+	const markConnected = () => {
+		keys.keep();
+		setStep( 3 );
+		if ( onClientsChanged ) {
+			onClientsChanged();
+		}
+	};
 
 	useEffect( () => {
-		if ( ! isOauthApp ) {
-			oauthBaselineRef.current = null;
-			return undefined;
+		if ( 3 === step && onConnected ) {
+			onConnected( activeApp );
 		}
-		let alive = true;
-		api( 'oauth-settings' )
-			.then( ( res ) => alive && setOauthState( res ) )
-			.catch( () => {} );
-		api( 'oauth-connections' )
-			.then( ( rows ) => {
-				if ( alive && ! oauthBaselineRef.current ) {
-					oauthBaselineRef.current = snapshotConnections( rows );
-				}
-			} )
-			.catch( () => {} );
-		return () => {
-			alive = false;
-		};
-	}, [ isOauthApp ] );
+		// eslint-disable-next-line react-hooks/exhaustive-deps -- once, on arrival.
+	}, [ step ] );
 
-	// Explicit, labeled enable — never silent (OAuth is off by default on
+	/* ----- switching paths ----- */
+
+	// "Use a key instead": make a key for the same app and show its setup.
+	// The getting-ready step waits while the key is made, and is where an
+	// older key for the app offers replace or add.
+	const switchToKey = () => {
+		setPreferAddress( false );
+		setPatienceUp( false );
+		setStep( 0 );
+		pickByKey( app );
+	};
+
+	// "Use the address instead": drop an uncopied key and show the address.
+	const switchToAddress = () => {
+		keys.discard();
+		setPatienceUp( false );
+		setPreferAddress( true );
+	};
+
+	// Cancel on "already has a key": back to the address the owner came
+	// from, or to the app choice.
+	const cancelDuplicate = () => {
+		setDuplicateOf( null );
+		if ( app ) {
+			setPreferAddress( null );
+			setStep( 1 );
+			return;
+		}
+		backToPick();
+	};
+
+	// Explicit, labelled enable, never silent (sign-in is off by default on
 	// purpose). Only ever sends enabled: true; the disable path lives in
 	// Settings, where its purge-all-grants consequence is explained.
 	const enableOauth = () => {
@@ -251,159 +318,68 @@ export default function ConnectWizard( {
 			.finally( () => setEnablingOauth( false ) );
 	};
 
-	/* ----- live listening: flip to done on the app's first request ----- */
-
-	const pollRef = useRef( null );
-	useEffect( () => {
-		if ( step === 0 || step === 3 || ( ! cred && ! isOauthApp ) ) {
-			return undefined;
-		}
-		pollRef.current = window.setInterval( () => {
-			if ( isOauthApp ) {
-				// The minted-key signal can never fire for an OAuth app — the
-				// connected event is a grant that wasn't in the baseline (the
-				// consent screen was completed) or bearer activity newer than
-				// anything the baseline saw (a reconnect).
-				api( 'oauth-connections' )
-					.then( ( rows ) => {
-						const base = oauthBaselineRef.current;
-						if ( ! base ) {
-							oauthBaselineRef.current =
-								snapshotConnections( rows );
-							return;
-						}
-						const connected = ( rows || [] ).some(
-							( r ) =>
-								! base.ids.has( r.id ) ||
-								( r.last_used || 0 ) > base.maxLastUsed
-						);
-						if ( connected ) {
-							setStep( 3 );
-							if ( onClientsChanged ) {
-								onClientsChanged();
-							}
-						}
-					} )
-					.catch( () => {} );
-				return;
-			}
-			api( 'clients' )
-				.then( ( res ) => {
-					const me = ( res.clients || [] ).find(
-						( c ) => c.uuid === cred.uuid
-					);
-					if ( me && me.last_used ) {
-						setStep( 3 );
-						if ( onClientsChanged ) {
-							onClientsChanged();
-						}
-					}
-				} )
-				.catch( () => {} );
-		}, 3000 );
-		return () => window.clearInterval( pollRef.current );
-	}, [ cred, step, onClientsChanged, isOauthApp ] );
-
-	// Offer troubleshooting once the wait step has been up a while.
-	useEffect( () => {
-		if ( step !== 2 ) {
-			return undefined;
-		}
-		setPatienceUp( false );
-		const t = window.setTimeout(
-			() => setPatienceUp( true ),
-			PATIENCE * 1000
-		);
-		return () => window.clearTimeout( t );
-	}, [ step ] );
-
 	let config = '';
-	if ( isOauthApp ) {
-		config = buildGuideConfig( app );
-	} else if ( cred ) {
-		config = buildConfig( app, cred.password );
+	let links = [];
+	if ( activeApp && byAddress ) {
+		config = buildConfig( app, null, 'address' );
+		links = installLinks( app, null, 'address' );
+	} else if ( activeApp && cred ) {
+		config = buildConfig( app, cred.password, 'key' );
+		links = installLinks( app, cred.password, 'key' );
 	}
 
-	return (
-		<div className="saddle-wizard">
-			<div className="saddle-wizard__top">
-				<Steps
-					aria-label={ __( 'Setup progress', 'saddle' ) }
-					steps={ STEPS }
-					current={ step }
-				/>
-				{ step < 3 && (
-					<Button
-						variant="ghost"
-						className="saddle-wizard__cancel"
-						onClick={ () => exit( false ) }
-					>
-						{ __( 'Cancel', 'saddle' ) }
-					</Button>
-				) }
+	// Getting ready: the sign-in state, and the key on the key path. An error
+	// or an older key draws its own choice below instead.
+	if ( presetApp && 0 === step && ! keys.error && ! duplicateOf ) {
+		return (
+			<div className="saddle-wizard saddle-wizard--embedded">
+				<Spinner />
 			</div>
+		);
+	}
 
-			{ error && (
-				<Notice tone="danger" onDismiss={ () => setError( null ) }>
-					{ error }
+	// The app's own name, as the drawer says it, not "Claude Code 2".
+	const duplicateLabel = duplicateOf
+		? ( APPS.find( ( a ) => a.key === duplicateOf.key ) || {} ).label
+		: '';
+
+	return (
+		<div className="saddle-wizard saddle-wizard--embedded">
+			{ keys.error && (
+				<Notice tone="danger" onDismiss={ keys.clearError }>
+					{ keys.error }
 				</Notice>
 			) }
 
-			{ /* ---------- Step 1: choose the app ---------- */ }
-			{ step === 0 && (
-				<div className="saddle-wizard__step" key="pick">
-					<h2 className="saddle-wizard__title">
-						{ __( 'Which app are you connecting?', 'saddle' ) }
-					</h2>
-					<p className="saddle-wizard__lead">
-						{ __(
-							'When you pick an app, WordPress creates a sign-in key just for it and Saddle prepares the whole setup. If you leave before using the key, it’s removed automatically — nothing is left behind.',
-							'saddle'
-						) }
-					</p>
-
-					{ ! saddleData.appPasswords && (
-						<Notice tone="warning">
-							{ saddleData.ssl
+			{ /* ---------- An older key, or an error: no app picker ---------- */ }
+			{ 0 === step && (
+				<div className="saddle-wizard__step" key="ready">
+					{ duplicateOf && (
+						<p className="saddle-wizard__lead">
+							{ sprintf(
+								/* translators: %s: app name, such as Claude Code. */
+								__( '%s already has a key.', 'saddle' ),
+								duplicateLabel
+							) }{ ' ' }
+							{ duplicateOf.existing.last_used
 								? __(
-										'Application Passwords appear to be turned off — often by a security plugin. Enable them under Users → Profile before connecting.',
+										'That connection has been used. Replacing its key stops the old one at once, then you paste the new setup into the app. Add a separate connection only for a second computer.',
 										'saddle'
 								  )
 								: __(
-										'WordPress turns off app connections on sites that aren’t served over HTTPS (like http://localhost), so this won’t work until then.',
+										'That connection was never used, so its setup probably didn’t finish. Replace its key to try again without leaving an extra key behind.',
 										'saddle'
 								  ) }
-						</Notice>
+						</p>
 					) }
-
-					{ duplicateOf && (
-						<CalloutCard
-							className="saddle-wizard__duplicate"
-							tone="warning"
-							title={ sprintf(
-								/* translators: %s: the existing connection's name. */
-								__( '“%s” is already connected', 'saddle' ),
-								duplicateOf.existing.label ||
-									duplicateOf.existing.name
-							) }
-							description={
-								duplicateOf.existing.last_used
-									? __(
-											'That connection has been used. Replacing its key issues a fresh one and the old key stops working instantly — you just paste the new setup into the app. Add a separate connection only for a second computer.',
-											'saddle'
-									  )
-									: __(
-											'That connection has never been used — it probably didn’t finish setup. Replacing its key is the clean way to try again; nothing extra is left behind.',
-											'saddle'
-									  )
-							}
-						>
-							<div className="saddle-wizard__actions">
+					<div className="saddle-wizard__actions saddle-wizard__actions--start">
+						{ duplicateOf && (
+							<>
 								<Button
 									variant="primary"
 									onClick={ replaceExisting }
-									loading={ !! creating }
-									disabled={ !! creating }
+									loading={ keys.busy }
+									disabled={ keys.busy }
 								>
 									{ __(
 										'Replace its key (recommended)',
@@ -415,407 +391,310 @@ export default function ConnectWizard( {
 									onClick={ () =>
 										createFresh( duplicateOf.key )
 									}
-									disabled={ !! creating }
+									disabled={ keys.busy }
 								>
 									{ __( 'Add another connection', 'saddle' ) }
 								</Button>
 								<Button
 									variant="ghost"
-									onClick={ () => setDuplicateOf( null ) }
-									disabled={ !! creating }
+									onClick={ cancelDuplicate }
+									disabled={ keys.busy }
 								>
-									{ __( 'Never mind', 'saddle' ) }
+									{ __( 'Cancel', 'saddle' ) }
 								</Button>
-							</div>
-						</CalloutCard>
-					) }
-
-					<CardRadioGroup
-						className="saddle-wizard__apps"
-						aria-label={ __(
-							'Which app are you connecting?',
-							'saddle'
+							</>
 						) }
-						onChange={ pick }
-						options={ APPS.map( ( a ) => ( {
-							value: a.key,
-							icon:
-								creating === a.key ? (
-									<Spinner />
-								) : (
-									<AppLogo app={ a.key } />
-								),
-							title: a.label,
-							description: a.kind,
-							disabled: !! creating,
-						} ) ) }
-					/>
+						{ ! duplicateOf && keys.error && (
+							<>
+								<Button
+									variant="secondary"
+									onClick={ () => {
+										keys.clearError();
+										pickByKey( app || presetApp );
+									} }
+								>
+									{ __( 'Try again', 'saddle' ) }
+								</Button>
+								<Button variant="ghost" onClick={ backToPick }>
+									{ __( 'Back', 'saddle' ) }
+								</Button>
+							</>
+						) }
+					</div>
 				</div>
 			) }
 
-			{ /* ---------- Step 2: paste one thing ---------- */ }
-			{ step === 1 && activeApp && ( cred || isOauthApp ) && (
-				<div className="saddle-wizard__step" key="setup">
-					<h2 className="saddle-wizard__title">
+			{ /* ---------- A web app can't reach this computer (P7) ---------- */ }
+			{ 1 === step && activeApp && unreachable && ! activeApp.viaKey && (
+				<div className="saddle-wizard__step" key="unreachable">
+					<p className="saddle-wizard__lead">
 						{ sprintf(
-							/* translators: %s: the app name. */
-							__( 'Set up %s', 'saddle' ),
+							/* translators: %s: app name, such as ChatGPT. */
+							__(
+								'%s runs on its own servers, so it can’t reach a site on this computer. Try Claude Code, Cursor or Codex here, or connect once the site is online.',
+								'saddle'
+							),
 							activeApp.label
 						) }
-					</h2>
-					<p className="saddle-wizard__lead">{ activeApp.how }</p>
-
-					{ /* The sign-in switch is off by default — surface it here
-					     with a labeled, one-click enable instead of letting the
-					     instructions point at a server that isn't there. */ }
-					{ isOauthApp &&
-						oauthState &&
-						! oauthState.enabled &&
-						( oauthState.ready ? (
-							<CalloutCard
-								className="saddle-wizard__oauth-gate"
-								tone="warning"
-								title={ __(
-									'One switch first: sign-in for ChatGPT',
-									'saddle'
-								) }
-								description={ __(
-									'ChatGPT signs in through your WordPress instead of using a pasted key, and that sign-in is currently off (it’s off by default). Turn it on and ChatGPT can ask to connect — you’ll still approve it on screen before it gets any access.',
-									'saddle'
-								) }
-							>
-								{ oauthError && (
-									<Notice
-										tone="danger"
-										onDismiss={ () =>
-											setOauthError( null )
-										}
-									>
-										{ oauthError }
-									</Notice>
-								) }
-								<Button
-									variant="primary"
-									onClick={ enableOauth }
-									loading={ enablingOauth }
-									disabled={ enablingOauth }
-								>
-									{ __( 'Turn on sign-in', 'saddle' ) }
-								</Button>
-							</CalloutCard>
-						) : (
-							<CalloutCard
-								className="saddle-wizard__oauth-gate"
-								tone="warning"
-								title={ __(
-									'Your site can’t offer sign-in yet',
-									'saddle'
-								) }
-								description={
-									oauthState.permalinks
-										? __(
-												'This needs your site to be served over HTTPS first — a sign-in token sent over plain HTTP can be read in transit.',
-												'saddle'
-										  )
-										: __(
-												'This needs pretty permalinks. Go to Settings → Permalinks, choose anything other than Plain, and come back.',
-												'saddle'
-										  )
-								}
-							/>
-						) ) }
-					{ isOauthApp && oauthState?.enabled && (
-						<p className="saddle-wizard__hint">
-							{ __(
-								'Sign-in for ChatGPT is on — it can ask to connect, and you approve it on screen.',
-								'saddle'
-							) }
-						</p>
-					) }
-
-					<div className="saddle-wizard__config">
-						<CodeBlock
-							dark
-							copy={ false }
-							label={
-								isOauthApp
-									? __( 'Your connection details', 'saddle' )
-									: sprintf(
-											/* translators: %s: the connection label. */
-											__(
-												'Made for “%s” just now',
-												'saddle'
-											),
-											cred.label
-									  )
-							}
-							code={ config }
-						/>
-						<Button
-							variant="primary"
-							className="saddle-wizard__copy"
-							onClick={ () => {
-								copyConfig( config );
-								setEverCopied( true );
-							} }
-						>
-							{ configCopied
-								? __( 'Copied ✓', 'saddle' )
-								: __( 'Copy setup', 'saddle' ) }
-						</Button>
-					</div>
-
-					<CalloutCard
-						className="saddle-wizard__cando"
-						title={ sprintf(
-							/* translators: %s: the app name. */
-							__( 'What %s will be able to do', 'saddle' ),
-							activeApp.label
-						) }
-						description={ level.one }
-					>
-						{ isOauthApp ? (
-							<p className="saddle-wizard__cando-note">
-								{ __(
-									'ChatGPT signs in with your approval — you’ll see a consent screen here before it gets any access, and disconnecting it ends that access instantly.',
-									'saddle'
-								) }
-							</p>
-						) : (
-							<>
-								<p className="saddle-wizard__cando-note">
-									{ __(
-										'Its sign-in key works only for this app, only on this site, and only through Saddle — it can’t touch the rest of WordPress. Disconnect it anytime and access ends instantly. Go back without copying and the key is discarded.',
-										'saddle'
-									) }
-								</p>
-								<p className="saddle-wizard__cando-note">
-									{ __(
-										'The key appears only this once, inside the setup above. Saddle keeps just its name and last four characters — never the key itself.',
-										'saddle'
-									) }
-								</p>
-							</>
-						) }
-					</CalloutCard>
-
-					{ IS_LOCAL && (
-						<p className="saddle-wizard__hint">
-							{ __(
-								'This site runs on a local address, so the app must run on this same computer to reach it.',
-								'saddle'
-							) }
-						</p>
-					) }
-
+					</p>
 					<div className="saddle-wizard__actions">
 						<Button variant="ghost" onClick={ backToPick }>
 							{ __( 'Back', 'saddle' ) }
 						</Button>
-						<Button
-							variant="primary"
-							onClick={ () => setStep( 2 ) }
-							disabled={
-								! everCopied ||
-								( isOauthApp && ! oauthState?.enabled )
-							}
-						>
-							{ __( 'I’ve pasted it', 'saddle' ) }
-						</Button>
 					</div>
 				</div>
 			) }
 
-			{ /* ---------- Step 3: say hello (live) ---------- */ }
-			{ step === 2 && activeApp && (
-				<div className="saddle-wizard__step" key="hello">
-					<h2 className="saddle-wizard__title">
-						{ sprintf(
-							/* translators: %s: the app name. */
-							__( 'Now say hello from %s', 'saddle' ),
-							activeApp.label
+			{ /* ---------- The setup ---------- */ }
+			{ 1 === step &&
+				activeApp &&
+				( cred || byAddress ) &&
+				! ( unreachable && ! activeApp.viaKey ) && (
+					<div className="saddle-wizard__step" key="setup">
+						{ unreachable && (
+							<p className="saddle-wizard__lead">
+								{ sprintf(
+									/* translators: %s: app name, such as Claude. */
+									__(
+										'%s runs on its own servers, so it can’t reach a site on this computer.',
+										'saddle'
+									),
+									activeApp.label
+								) }{ ' ' }
+								{ sprintf(
+									/* translators: %s: app name, such as Claude. */
+									__(
+										'The %s desktop app can reach it through a small bridge.',
+										'saddle'
+									),
+									activeApp.label
+								) }
+							</p>
 						) }
-					</h2>
-					<p className="saddle-wizard__lead">{ activeApp.next }</p>
+						<p className="saddle-wizard__lead">
+							{ howFor( activeApp, mode, IS_LOCAL ) }
+						</p>
 
-					<Snippet
-						className="saddle-wizard__prompt"
-						value={ HELLO_PROMPT }
-						label={ __( 'Try asking', 'saddle' ) }
-					/>
+						{ /* The address path with sign-in still off: the switch
+						     first, with a labelled one-click enable, instead of
+						     pointing at a server that isn't there. */ }
+						{ byAddress &&
+							oauthState &&
+							! oauthState.enabled &&
+							( oauthState.ready ? (
+								<CalloutCard
+									className="saddle-wizard__oauth-gate"
+									tone="warning"
+									title={ __(
+										'One switch first: sign-in for apps',
+										'saddle'
+									) }
+									description={ sprintf(
+										/* translators: %s: the app name. */
+										__(
+											'%s signs in through your WordPress instead of a pasted key, and that sign-in is off. Turn it on, and the app gets no access until you approve it here.',
+											'saddle'
+										),
+										activeApp.label
+									) }
+									action={
+										<Button
+											variant="primary"
+											onClick={ enableOauth }
+											loading={ enablingOauth }
+											disabled={ enablingOauth }
+										>
+											{ __(
+												'Turn on sign-in',
+												'saddle'
+											) }
+										</Button>
+									}
+								>
+									{ oauthError && (
+										<Notice
+											tone="danger"
+											onDismiss={ () =>
+												setOauthError( null )
+											}
+										>
+											{ oauthError }
+										</Notice>
+									) }
+								</CalloutCard>
+							) : (
+								<CalloutCard
+									className="saddle-wizard__oauth-gate"
+									tone="warning"
+									title={ __(
+										'Your site can’t offer sign-in yet',
+										'saddle'
+									) }
+									description={
+										oauthState.permalinks
+											? __(
+													'This needs HTTPS first. A sign-in token sent over plain HTTP can be read in transit.',
+													'saddle'
+											  )
+											: __(
+													'This needs pretty permalinks. Go to Settings → Permalinks, choose anything other than Plain, and come back.',
+													'saddle'
+											  )
+									}
+								/>
+							) ) }
 
-					<div
-						className="saddle-wizard__listening"
-						role="status"
-						aria-live="polite"
-					>
-						<LiveIndicator>
-							{ sprintf(
-								/* translators: %s: the app name. */
-								__(
-									'Listening for %s — this updates by itself the moment it connects.',
-									'saddle'
-								),
-								activeApp.label
-							) }
-						</LiveIndicator>
-					</div>
+						<div className="saddle-wizard__config">
+							<CodeBlock
+								dark
+								copy={ false }
+								label={
+									byAddress
+										? __(
+												'Your connection address',
+												'saddle'
+										  )
+										: sprintf(
+												/* translators: %s: the connection label. */
+												__(
+													'Made for “%s” just now',
+													'saddle'
+												),
+												cred.label
+										  )
+								}
+								code={ config }
+								// The owner's own copy of the text counts too.
+								onCopy={ keys.keep }
+							/>
+							<Button
+								variant="primary"
+								className="saddle-wizard__copy"
+								onClick={ () => {
+									copyConfig( config );
+									keys.keep();
+								} }
+							>
+								{ configCopied
+									? __( 'Copied', 'saddle' )
+									: __( 'Copy setup', 'saddle' ) }
+							</Button>
+						</div>
 
-					{ patienceUp && (
-						<CalloutCard
-							className="saddle-wizard__trouble"
-							tone="warning"
-							title={ __(
-								'Taking longer than expected?',
-								'saddle'
-							) }
-						>
-							<ul>
-								<li>
+						{ /* One click instead of a paste, for apps that install a
+						     server from a link. Opening a link counts as copying:
+						     the setup has left this page either way. */ }
+						{ links.length > 0 && (
+							<div className="saddle-wizard__install">
+								<p className="saddle-wizard__hint">
 									{ sprintf(
 										/* translators: %s: the app name. */
 										__(
-											'Make sure you saved the setup and %s was restarted or reloaded after pasting.',
+											'Or open %s with the server filled in, and confirm it there.',
 											'saddle'
 										),
 										activeApp.label
 									) }
-								</li>
-								<li>
+								</p>
+								{ links.map( ( link ) => (
+									<Button
+										key={ link.key }
+										variant="secondary"
+										size="sm"
+										href={ link.href }
+										onClick={ keys.keep }
+									>
+										{ link.label }
+									</Button>
+								) ) }
+							</div>
+						) }
+
+						{ byAddress && activeApp.viaKey && (
+							<p className="saddle-wizard__hint">
+								{ __(
+									'A key also works, including from a script.',
+									'saddle'
+								) }{ ' ' }
+								<Button
+									variant="link"
+									onClick={ switchToKey }
+									disabled={ keys.busy }
+								>
+									{ __( 'Use a key instead', 'saddle' ) }
+								</Button>
+							</p>
+						) }
+						{ ! byAddress &&
+							activeApp.viaAddress &&
+							'address' === modeFor( activeApp, true ) && (
+								<p className="saddle-wizard__hint">
 									{ __(
-										'The app only connects when it’s actually used — ask it something about your site.',
+										'This app can also connect with the address and a sign-in screen.',
 										'saddle'
-									) }
-								</li>
-								{ isOauthApp && (
-									<li>
+									) }{ ' ' }
+									<Button
+										variant="link"
+										onClick={ switchToAddress }
+									>
 										{ __(
-											'If ChatGPT says it can’t fetch the sign-in details, a page cache may be serving old pages — clear your site’s cache and recreate the connector.',
+											'Use the address instead',
 											'saddle'
 										) }
-									</li>
+									</Button>
+								</p>
+							) }
+
+						{ IS_LOCAL && ! unreachable && (
+							<p className="saddle-wizard__hint">
+								{ __(
+									'This site runs on a local address, so the app must run on this same computer to reach it.',
+									'saddle'
 								) }
-								{ isOauthApp &&
-									'slow' === oauthState?.discovery && (
-										<li>
-											{ __(
-												'This site is answering too slowly for ChatGPT to finish connecting — it waits only a few seconds, then reports that the site doesn’t support signing in. Turn on page caching or move to a faster host, then recreate the connector.',
-												'saddle'
-											) }
-										</li>
-									) }
-								{ IS_LOCAL && (
-									<li>
-										{ __(
-											'This is a local site — the app must run on this same computer.',
-											'saddle'
-										) }
-									</li>
-								) }
-							</ul>
-							<ConnectionHealth />
-							<Button
-								variant="ghost"
-								onClick={ () => setStep( 1 ) }
-							>
-								{ __( 'Show the setup again', 'saddle' ) }
+							</p>
+						) }
+
+						{ renderWaiting &&
+							( ! byAddress || oauthState?.enabled ) &&
+							renderWaiting( {
+								app,
+								appLabel: activeApp.label,
+								keyId: cred ? `key:${ cred.uuid }` : null,
+								connected: markConnected,
+								onSlow: () => setPatienceUp( true ),
+							} ) }
+
+						{ /* Troubleshooting, once the wait has run long: only
+						     the checks that matter for this path (R2). */ }
+						{ patienceUp && (
+							<SelfCheck
+								app={ app }
+								path={ mode }
+								ssl={
+									oauthState
+										? !! oauthState.ssl
+										: !! saddleData.ssl
+								}
+								local={ IS_LOCAL }
+								permalinks={
+									oauthState ? oauthState.permalinks : true
+								}
+								onUseKey={
+									byAddress && activeApp.viaKey
+										? switchToKey
+										: null
+								}
+								onSkip={ exit }
+							/>
+						) }
+
+						<div className="saddle-wizard__actions">
+							<Button variant="ghost" onClick={ backToPick }>
+								{ __( 'Back', 'saddle' ) }
 							</Button>
-						</CalloutCard>
-					) }
-
-					<div className="saddle-wizard__actions">
-						<Button variant="ghost" onClick={ () => setStep( 1 ) }>
-							{ __( 'Back', 'saddle' ) }
-						</Button>
-						<Button variant="link" onClick={ () => exit( false ) }>
-							{ isOauthApp
-								? sprintf(
-										/* translators: %s: the app name. */
-										__(
-											'Close — it’ll appear here after you approve it in %s',
-											'saddle'
-										),
-										activeApp.label
-								  )
-								: __(
-										'Finish later — it’ll connect on first use',
-										'saddle'
-								  ) }
-						</Button>
+						</div>
 					</div>
-				</div>
-			) }
-
-			{ /* ---------- Done ---------- */ }
-			{ step === 3 && activeApp && (
-				<div
-					className="saddle-wizard__step saddle-wizard__step--done"
-					key="done"
-				>
-					<span className="saddle-wizard__check" aria-hidden="true">
-						<svg viewBox="0 0 52 52">
-							<circle cx="26" cy="26" r="24" fill="none" />
-							<path fill="none" d="M15 27l7.5 7.5L37 19" />
-						</svg>
-					</span>
-					<h2 className="saddle-wizard__title">
-						{ sprintf(
-							/* translators: %s: the app name. */
-							__( '%s is connected', 'saddle' ),
-							activeApp.label
-						) }
-					</h2>
-					<p className="saddle-wizard__lead">
-						{ isOauthApp
-							? sprintf(
-									/* translators: %s: the human-readable access level. */
-									__(
-										'You approved it, and it’s connected. Right now it can %s — change that anytime in Permissions.',
-										'saddle'
-									),
-									level.key === 'read'
-										? __(
-												'only read your content',
-												'saddle'
-										  )
-										: __(
-												'read and edit your content',
-												'saddle'
-										  )
-							  )
-							: sprintf(
-									/* translators: %s: the human-readable access level. */
-									__(
-										'It just made its first request. Right now it can %s — change that anytime in Permissions.',
-										'saddle'
-									),
-									level.key === 'read'
-										? __(
-												'only read your content',
-												'saddle'
-										  )
-										: __(
-												'read and edit your content',
-												'saddle'
-										  )
-							  ) }
-					</p>
-					<p className="saddle-wizard__lead saddle-wizard__lead--muted">
-						{ __(
-							'Manage or disconnect it anytime from the Connect tab.',
-							'saddle'
-						) }
-					</p>
-					<div className="saddle-wizard__actions saddle-wizard__actions--center">
-						<Button
-							variant="primary"
-							onClick={ () => exit( true ) }
-						>
-							{ __( 'Done', 'saddle' ) }
-						</Button>
-					</div>
-				</div>
-			) }
+				) }
 		</div>
 	);
 }

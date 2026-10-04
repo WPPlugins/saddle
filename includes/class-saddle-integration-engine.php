@@ -37,7 +37,7 @@ defined( 'ABSPATH' ) || exit;
  *
  * A catalog entry may declare, besides `prefix` and `title`:
  *   - `description`, `author`, `url` — shown to the owner on the
- *     Integrations screen. Plain text and a link; nothing is fetched.
+ *     Services section. Plain text and a link; nothing is fetched.
  *   - `force_destructive` (string[]) — source short names to gate even when
  *     the partner forgot the `destructive` annotation. Saddle's tier/gate
  *     promises are only as honest as partner annotation hygiene; this is
@@ -60,7 +60,7 @@ class Saddle_Integration_Engine {
 	/**
 	 * Slugs no integration may take. Each is a prefix Saddle's own tools
 	 * already use, so a wrapper under it would collide with them or be filed
-	 * under the wrong group on the Permissions screen.
+	 * under the wrong group in Settings → Advanced → Turn off single tools.
 	 *
 	 * @var string[]
 	 */
@@ -89,11 +89,13 @@ class Saddle_Integration_Engine {
 	private $default_catalog;
 
 	/**
-	 * Wrapper ids this engine has registered, so an idempotent re-run (a
-	 * second abilities-init pass, tests) skips its own wrappers silently and
-	 * the collision notice fires only for genuinely foreign abilities.
+	 * Wrapper ids this engine has registered, mapped to their integration's
+	 * slug, so an idempotent re-run (a second abilities-init pass, tests)
+	 * skips its own wrappers silently, the collision notice fires only for
+	 * genuinely foreign abilities, and each integration's tools are counted
+	 * by what was registered for it rather than by name prefix.
 	 *
-	 * @var array<string,bool>
+	 * @var array<string,string>
 	 */
 	private $registered = array();
 
@@ -291,7 +293,10 @@ class Saddle_Integration_Engine {
 		$readonly    = ! empty( $annotations['readonly'] );
 		$destructive = ! empty( $annotations['destructive'] );
 		$idempotent  = ! empty( $annotations['idempotent'] );
-		$tier        = $readonly ? 'read' : 'write';
+		// Pass through what the plugin declares; if it declares nothing, say
+		// open-world: Saddle can't vouch for another plugin's outbound calls.
+		$open_world = isset( $annotations['openWorldHint'] ) ? (bool) $annotations['openWorldHint'] : true;
+		$tier       = $readonly ? 'read' : 'write';
 
 		// The catalog can force the gate onto a source the partner forgot to
 		// annotate as destructive — a missing annotation must fail toward
@@ -334,10 +339,10 @@ class Saddle_Integration_Engine {
 				'input_schema'        => $schema,
 				'execute_callback'    => $this->executor( $short, $name, $title, $destructive, $readonly ),
 				'permission_callback' => Saddle_Capabilities::permission( $tier, $readonly ? 'read' : 'edit_posts', $short ),
-				'meta'                => saddle_ability_meta( $readonly, $destructive, $idempotent, $tier ),
+				'meta'                => saddle_ability_meta( $readonly, $destructive, $idempotent, $tier, $open_world ),
 			)
 		);
-		$this->registered[ $wrapper ] = true;
+		$this->registered[ $wrapper ] = $slug;
 	}
 
 	/**
@@ -453,6 +458,13 @@ class Saddle_Integration_Engine {
 							'' !== $target ? "#{$target}" : __( 'the given input', 'saddle' ),
 							$title
 						),
+						'done'    => sprintf(
+							/* translators: 1: tool label, 2: target, 3: plugin name. */
+							__( 'Ran "%1$s" on %2$s via the %3$s integration.', 'saddle' ),
+							$source->get_label(),
+							'' !== $target ? "#{$target}" : __( 'the given input', 'saddle' ),
+							$title
+						),
 						'preview' => array(
 							'tool'  => $name,
 							'input' => $input,
@@ -488,21 +500,26 @@ class Saddle_Integration_Engine {
 	 * Count of registered wrappers per active integration, for context lines:
 	 * slug => { title, count }. Only integrations with at least one wrapper.
 	 *
+	 * Counted from what this engine registered for each slug, not by name
+	 * prefix: the `rank` slug (Saddle Rank) would otherwise also count
+	 * Saddle's own saddle/rank-math-* tools, which exist on every site.
+	 *
 	 * @return array<string,array{title:string,count:int}>
 	 */
 	public function active_counts() {
 		if ( ! function_exists( 'wp_get_abilities' ) ) {
 			return array();
 		}
-		$names  = array_keys( wp_get_abilities() );
+		$live   = wp_get_abilities(); // Also runs the init pass that registers the wrappers.
+		$counts = array();
+		foreach ( $this->registered as $wrapper => $slug ) {
+			if ( isset( $live[ $wrapper ] ) ) {
+				$counts[ $slug ] = ( $counts[ $slug ] ?? 0 ) + 1;
+			}
+		}
 		$active = array();
 		foreach ( $this->integrations() as $slug => $def ) {
-			$count = 0;
-			foreach ( $names as $name ) {
-				if ( 0 === strpos( $name, 'saddle/' . $slug . '-' ) ) {
-					++$count;
-				}
-			}
+			$count = $counts[ $slug ] ?? 0;
 			if ( $count ) {
 				$active[ $slug ] = array(
 					'title' => $def['title'],
