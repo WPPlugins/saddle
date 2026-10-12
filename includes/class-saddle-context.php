@@ -70,7 +70,7 @@ class Saddle_Context {
 		if ( 'read' === $tier ) {
 			$allowed = __( 'You may READ content only. You cannot create, edit, or delete anything at the current access level.', 'saddle' );
 		} else {
-			$allowed = __( 'You may read content and create or edit posts, pages, and media. Deleting is possible but every deletion first returns a preview and a single-use confirmation token — you must call again with that token to actually delete. Nothing is ever deleted in one step.', 'saddle' );
+			$allowed = __( 'You may read content and create or edit posts, pages, and media. Some changes, such as deleting, first return a preview and a single-use confirmation token. Show the user the preview, and call again with the token only after they agree. Nothing is ever deleted in one step.', 'saddle' );
 		}
 
 		$lines = array();
@@ -259,6 +259,8 @@ class Saddle_Context {
 		$lines[] = '- ' . __( 'A 401 saying the key was rejected means the sign-in key was revoked or rotated. Ask the user to reconnect this app from Saddle → AI apps (or paste the fresh setup if they just rotated the key).', 'saddle' );
 		$lines[] = '- ' . __( 'A 401 saying no key arrived usually means the web server strips the Authorization header. Ask the user to open Saddle → Settings → Connection check and run it — it can fix this automatically on most hosts.', 'saddle' );
 		$lines[] = '- ' . __( 'A destructive tool answering with a preview and a confirm_token is NOT an error — that is the approval gate. Show the user the preview; call again with the token only after they agree.', 'saddle' );
+		$lines[] = '- ' . __( 'Plugins and themes are installed only from the WordPress.org directory, by slug (search-plugins finds a plugin), and arrive inactive: activating is a separate, confirmed step (activate-plugin or activate-theme). Saddle never installs from a zip or a URL and never deletes a plugin or theme, so send the user to wp-admin for those.', 'saddle' );
+		$lines[] = '- ' . __( 'update-core applies minor WordPress releases, and a major release only when the owner has turned on "Major WordPress releases" in Saddle → Settings. A refusal for a major release is that setting: tell the user, do not retry.', 'saddle' );
 		$lines[] = '';
 
 		// Recent-changes recall: what connected agents changed lately, from
@@ -448,6 +450,10 @@ class Saddle_Context {
 
 		$counts = Saddle_Capabilities::hidden_tool_counts();
 		$lines  = array();
+		// The owner's word for the level ("Edit content"), the one AI apps
+		// shows, so the agent names it the way the owner will look for it.
+		$labels = Saddle_Access::labels();
+		$tier   = Saddle_Capabilities::get_tier();
 
 		if ( ! empty( $counts['tier'] ) ) {
 			$lines[] = '- ' . sprintf(
@@ -459,7 +465,7 @@ class Saddle_Context {
 					'saddle'
 				),
 				(int) $counts['tier'],
-				Saddle_Capabilities::get_tier()
+				isset( $labels[ $tier ] ) ? $labels[ $tier ] : $tier
 			);
 		}
 

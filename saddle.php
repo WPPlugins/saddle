@@ -3,7 +3,7 @@
  * Plugin Name:       Saddle
  * Plugin URI:        https://saddle.to
  * Description:       Let Claude, ChatGPT and Cursor work on your site through MCP. Each app starts read-only, and every delete asks you first.
- * Version:           1.5.1
+ * Version:           1.5.2
  * Requires at least: 6.9
  * Requires PHP:      7.4
  * Author:            PlugPress
@@ -18,7 +18,7 @@
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'SADDLE_VERSION', '1.5.1' );
+define( 'SADDLE_VERSION', '1.5.2' );
 define( 'SADDLE_FILE', __FILE__ );
 define( 'SADDLE_DIR', plugin_dir_path( __FILE__ ) );
 define( 'SADDLE_URL', plugin_dir_url( __FILE__ ) );
@@ -121,6 +121,9 @@ require_once SADDLE_DIR . 'includes/class-saddle-undo-steps.php';
 require_once SADDLE_DIR . 'includes/class-saddle-rehearsal.php';
 require_once SADDLE_DIR . 'includes/class-saddle-post-types.php';
 require_once SADDLE_DIR . 'includes/class-saddle-update-runner.php';
+require_once SADDLE_DIR . 'includes/class-saddle-install-runner.php';
+require_once SADDLE_DIR . 'includes/class-saddle-offer-runner.php';
+require_once SADDLE_DIR . 'includes/class-saddle-directory.php';
 require_once SADDLE_DIR . 'includes/class-saddle-unsplash.php';
 require_once SADDLE_DIR . 'includes/class-saddle-connection.php';
 require_once SADDLE_DIR . 'includes/class-saddle-http.php';
@@ -333,6 +336,8 @@ final class Saddle {
 			require_once SADDLE_DIR . 'includes/abilities/site-editor-writes.php';
 			require_once SADDLE_DIR . 'includes/abilities/site.php';
 			require_once SADDLE_DIR . 'includes/abilities/updates.php';
+			require_once SADDLE_DIR . 'includes/abilities/installs.php';
+			require_once SADDLE_DIR . 'includes/abilities/core-updates.php';
 			require_once SADDLE_DIR . 'includes/abilities/users.php';
 			require_once SADDLE_DIR . 'includes/abilities/context.php';
 			require_once SADDLE_DIR . 'includes/abilities/lint.php';
@@ -358,6 +363,8 @@ final class Saddle {
 			add_action( 'wp_abilities_api_init', 'saddle_register_site_editor_write_abilities' );
 			add_action( 'wp_abilities_api_init', 'saddle_register_site_abilities' );
 			add_action( 'wp_abilities_api_init', 'saddle_register_update_abilities' );
+			add_action( 'wp_abilities_api_init', 'saddle_register_install_abilities' );
+			add_action( 'wp_abilities_api_init', 'saddle_register_core_update_abilities' );
 			add_action( 'wp_abilities_api_init', 'saddle_register_user_abilities' );
 			add_action( 'wp_abilities_api_init', 'saddle_register_context_abilities' );
 			add_action( 'wp_abilities_api_init', 'saddle_register_lint_abilities' );
@@ -518,11 +525,28 @@ final class Saddle {
 	 * the built-in transport serves the route and Saddle never starts that
 	 * adapter itself.
 	 *
+	 * MCP Adapter 0.7.0 moved the other way (#340): McpServer::get_tools(),
+	 * get_resources() and get_prompts() now need the request's negotiated
+	 * protocol schema, and the handshake and list filters carry new record
+	 * types. Saddle's server code is written against the 0.5–0.6 API, and on
+	 * 0.7.0 it fatalled every request. Until it supports the new API, a
+	 * server whose get_tools() wants arguments is treated like a copy that is
+	 * too old: the built-in transport serves the route.
+	 *
 	 * @param string $prompt_class The adapter's prompt class. A parameter only so the probe can be tested.
+	 * @param string $server_class The adapter's server class. A parameter only so the probe can be tested.
 	 * @return bool
 	 */
-	public static function adapter_is_current( $prompt_class = '\\WP\\MCP\\Domain\\Prompts\\McpPrompt' ) {
-		return method_exists( $prompt_class, 'fromArray' );
+	public static function adapter_is_current( $prompt_class = '\\WP\\MCP\\Domain\\Prompts\\McpPrompt', $server_class = '\\WP\\MCP\\Core\\McpServer' ) {
+		if ( ! method_exists( $prompt_class, 'fromArray' ) || ! method_exists( $server_class, 'get_tools' ) ) {
+			return false;
+		}
+
+		try {
+			return 0 === ( new ReflectionMethod( ltrim( $server_class, '\\' ), 'get_tools' ) )->getNumberOfRequiredParameters();
+		} catch ( ReflectionException $e ) {
+			return false;
+		}
 	}
 
 
