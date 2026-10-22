@@ -3,7 +3,7 @@
  * Plugin Name:       Saddle
  * Plugin URI:        https://saddle.to
  * Description:       Let Claude, ChatGPT and Cursor work on your site through MCP. Each app starts read-only, and every delete asks you first.
- * Version:           1.5.2
+ * Version:           1.6.0
  * Requires at least: 6.9
  * Requires PHP:      7.4
  * Author:            PlugPress
@@ -18,7 +18,7 @@
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'SADDLE_VERSION', '1.5.2' );
+define( 'SADDLE_VERSION', '1.6.0' );
 define( 'SADDLE_FILE', __FILE__ );
 define( 'SADDLE_DIR', plugin_dir_path( __FILE__ ) );
 define( 'SADDLE_URL', plugin_dir_url( __FILE__ ) );
@@ -119,6 +119,7 @@ require_once SADDLE_DIR . 'includes/class-saddle-journal.php';
 require_once SADDLE_DIR . 'includes/class-saddle-undo.php';
 require_once SADDLE_DIR . 'includes/class-saddle-undo-steps.php';
 require_once SADDLE_DIR . 'includes/class-saddle-rehearsal.php';
+require_once SADDLE_DIR . 'includes/class-saddle-tool-modes.php';
 require_once SADDLE_DIR . 'includes/class-saddle-post-types.php';
 require_once SADDLE_DIR . 'includes/class-saddle-update-runner.php';
 require_once SADDLE_DIR . 'includes/class-saddle-install-runner.php';
@@ -179,6 +180,7 @@ require_once SADDLE_DIR . 'includes/admin/class-saddle-rest.php';
 require_once SADDLE_DIR . 'includes/admin/class-saddle-notices-admin.php';
 require_once SADDLE_DIR . 'includes/admin/class-saddle-connections-rest.php';
 require_once SADDLE_DIR . 'includes/admin/class-saddle-approvals-rest.php';
+require_once SADDLE_DIR . 'includes/admin/class-saddle-tool-modes-rest.php';
 require_once SADDLE_DIR . 'includes/admin/class-saddle-services-rest.php';
 require_once SADDLE_DIR . 'includes/admin/class-saddle-onboarding-rest.php';
 require_once SADDLE_DIR . 'includes/admin/class-saddle-modules-rest.php';
@@ -274,6 +276,9 @@ final class Saddle {
 		add_action( 'admin_menu', array( 'Saddle_Settings', 'register_menu' ), 9 );
 		add_action( 'admin_menu', array( 'Saddle_Settings', 'order_submenu' ), 999 );
 		add_action( 'admin_init', array( 'Saddle_Settings', 'redirect_legacy' ) );
+		// The Services page is gone (#369): WordPress refuses its old address
+		// before admin_init, so catch it there too.
+		add_action( 'admin_page_access_denied', array( 'Saddle_Settings', 'redirect_legacy' ) );
 		add_filter( 'plugin_action_links_' . plugin_basename( SADDLE_FILE ), array( 'Saddle_Settings', 'action_links' ) );
 		add_action( 'admin_enqueue_scripts', array( 'Saddle_Modules', 'register_palette' ), 1 );
 		add_action( 'admin_enqueue_scripts', array( 'Saddle_Settings', 'enqueue_assets' ) );
@@ -309,6 +314,7 @@ final class Saddle {
 		Saddle_Access::register();
 		add_action( 'rest_api_init', array( 'Saddle_Connections_REST', 'register_routes' ) );
 		add_action( 'rest_api_init', array( 'Saddle_Approvals_REST', 'register_routes' ) );
+		add_action( 'rest_api_init', array( 'Saddle_Tool_Modes_REST', 'register_routes' ) );
 		add_action( 'rest_api_init', array( 'Saddle_Services_REST', 'register_routes' ) );
 		add_action( 'rest_api_init', array( 'Saddle_Modules_REST', 'register_routes' ) );
 
@@ -327,6 +333,7 @@ final class Saddle {
 		// Rehearsal mode wraps every write tool at registration, so it has to
 		// be hooked before wp_abilities_api_init fires.
 		Saddle_Rehearsal::init();
+		Saddle_Tool_Modes::init();
 
 		// The MCP surface and abilities require core's Abilities API (WP 6.9+).
 		if ( self::abilities_api_available() ) {

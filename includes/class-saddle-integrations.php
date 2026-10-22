@@ -17,7 +17,7 @@ defined( 'ABSPATH' ) || exit;
  * `saddle_integrations` filter (see docs/integrating.md). PlugPress's own
  * plugins, listed in {@see self::FIRST_PARTY}, are live as soon as they are
  * active. Every other plugin's tools stay off until the site owner switches
- * them on under Services — Saddle can't vouch for a stranger's
+ * them on under Settings → Advanced — Saddle can't vouch for a stranger's
  * annotations, and even a read tool can expose data the owner didn't expect
  * an agent to see (non-negotiable #2).
  */
@@ -31,10 +31,14 @@ class Saddle_Integrations {
 	 * saddle-rank/*). `waggle` stays for the sites still running Waggle.
 	 * `bridle` and `bridle-kb` are Bridle, the support inbox, and Bridle KB,
 	 * its knowledge base; both enrol themselves (bridle/*, bridle-kb/*).
+	 * `mailpuff` is Mailpuff, PlugPress's newsletter plugin (mailpuff/*); it
+	 * was Saddle CRM, enrolled as `crm`, until it left the Saddle family on
+	 * 2026-10-08, then Stirrup for a while. No released install enrols as
+	 * `crm` or `stirrup`.
 	 *
 	 * @var string[]
 	 */
-	const FIRST_PARTY = array( 'waggle', 'mailyard', 'analytics', 'rank', 'crm', 'bridle', 'bridle-kb' );
+	const FIRST_PARTY = array( 'waggle', 'mailyard', 'analytics', 'rank', 'bridle', 'bridle-kb', 'mailpuff' );
 
 	/**
 	 * Option holding the third-party slugs the owner has switched on.
@@ -190,7 +194,7 @@ class Saddle_Integrations {
 	}
 
 	/**
-	 * Every installed integration, for Saddle → Services.
+	 * Every installed integration, for Saddle → Settings.
 	 *
 	 * `tools` counts the partner's own abilities, so an integration that is
 	 * still off shows what switching it on would add.
@@ -357,7 +361,7 @@ class Saddle_Integrations {
 			}
 			$lines[] = sprintf(
 				/* translators: %s: plugin name. */
-				__( '- %s is installed, but the site owner has not switched on its tools. If they are needed, tell the user they can turn it on under Saddle → Services.', 'saddle' ),
+				__( '- %s is installed, but the site owner has not switched on its tools. If they are needed, tell the user they can turn it on under Saddle → Settings.', 'saddle' ),
 				$row['title']
 			);
 		}

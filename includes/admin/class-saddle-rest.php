@@ -364,6 +364,11 @@ class Saddle_REST_Admin {
 						'type' => 'string',
 						'enum' => array( 'app' ),
 					),
+					// Home's chart of the week: when each entry happened.
+					'times' => array(
+						'type'    => 'boolean',
+						'default' => false,
+					),
 				),
 			)
 		);
@@ -1072,8 +1077,9 @@ class Saddle_REST_Admin {
 	 * @return WP_REST_Response
 	 */
 	public static function get_capabilities() {
-		$catalog   = array();
-		$abilities = function_exists( 'wp_get_abilities' ) ? wp_get_abilities() : array();
+		$catalog     = array();
+		$abilities   = function_exists( 'wp_get_abilities' ) ? wp_get_abilities() : array();
+		$recommended = Saddle_Tool_Modes::recommended();
 
 		foreach ( $abilities as $key => $ability ) {
 			$name = is_string( $key ) ? $key : $ability->get_name();
@@ -1109,6 +1115,13 @@ class Saddle_REST_Admin {
 				'lane'        => $lane,
 				'category'    => self::category_for( $short, $name ),
 				'enabled'     => Saddle_Capabilities::is_ability_enabled( $short ),
+				// Allow, Ask first or Off (#364). Ask first is offered only for a
+				// tool that changes something; `new` marks one that arrived as
+				// Ask first because the owner has not chosen for it yet.
+				'mode'        => Saddle_Tool_Modes::mode( $short ),
+				'askable'     => ! $readonly,
+				'new'         => Saddle_Tool_Modes::is_new( $short ),
+				'recommended' => in_array( $short, $recommended, true ),
 				// False when the tool cannot run on this site: its plugin is
 				// not active, or its service has no key. Such a tool is also
 				// left out of tools/list.
@@ -1219,7 +1232,7 @@ class Saddle_REST_Admin {
 			'rank-math' => array( __( 'Rank Math', 'saddle' ), __( 'Reads and edits Rank Math’s own SEO fields.', 'saddle' ), array( 'Saddle_Rank_Math', 'is_active' ) ),
 			'aioseo'    => array( __( 'AIOSEO', 'saddle' ), __( 'Reads and edits AIOSEO’s own SEO fields.', 'saddle' ), array( 'Saddle_Aioseo', 'is_active' ) ),
 			'wc'        => array( __( 'WooCommerce', 'saddle' ), __( 'Products and orders.', 'saddle' ), array( 'Saddle_WC', 'is_active' ) ),
-			'unsplash'  => array( __( 'Unsplash', 'saddle' ), __( 'Stock-photo search and import, built into Saddle. Needs an Access Key under Saddle → Services.', 'saddle' ), null ),
+			'unsplash'  => array( __( 'Unsplash', 'saddle' ), __( 'Stock-photo search and import, built into Saddle. Needs an Access Key under Saddle → Settings.', 'saddle' ), null ),
 		);
 		foreach ( $natives as $slug => $native ) {
 			list( $title, $description, $probe ) = $native;
@@ -1537,7 +1550,9 @@ class Saddle_REST_Admin {
 	 * GET /audit-log — real entries from the Saddle_Log store.
 	 *
 	 * Optional `since` (Unix seconds, UTC) keeps only entries at or after it;
-	 * Home reads `total` with it for the week's exact counts.
+	 * Home reads `total` with it for the week's exact counts. With `times`,
+	 * the answer also carries `times`: when every matching entry happened
+	 * (Unix seconds, newest first), for Home's chart of the week.
 	 *
 	 * @param WP_REST_Request $request Request.
 	 * @return WP_REST_Response
@@ -1568,6 +1583,10 @@ class Saddle_REST_Admin {
 		 */
 		$result['entries'] = array_values( (array) apply_filters( 'saddle_audit_log', $result['entries'] ) );
 		$result['enabled'] = true;
+
+		if ( $request->get_param( 'times' ) ) {
+			$result['times'] = class_exists( 'Saddle_Log' ) ? Saddle_Log::times( $type, $since, $by ) : array();
+		}
 
 		return new WP_REST_Response( $result, 200 );
 	}

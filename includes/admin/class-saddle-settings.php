@@ -51,12 +51,12 @@ class Saddle_Settings {
 			// The first submenu shares the menu's slug, which is what renames
 			// WordPress's automatic "Saddle" item to "Home". WordPress prints a
 			// submenu title as HTML (wp-admin/menu-header.php), so the label is
-			// escaped here, after the icon. The page title stays plain text.
+			// escaped here. Labels only, no icons (#369).
 			$hook = add_submenu_page(
 				self::PAGE_SLUG,
 				/* translators: %s: page name, such as Dashboard or AI apps. */
 				sprintf( __( '%s ‹ Saddle', 'saddle' ), $area['title'] ),
-				Saddle_Nav_Icons::menu_slot( $area['icon'] ) . esc_html( $area['title'] ),
+				esc_html( $area['title'] ),
 				$area['capability'],
 				$area['slug'],
 				array( __CLASS__, 'render_page' )
@@ -72,8 +72,8 @@ class Saddle_Settings {
 	}
 
 	/**
-	 * The menu's icons and hairline, on every admin screen where the Saddle
-	 * menu shows. Printed only for users who can see the menu.
+	 * The menu's hairline, on every admin screen where the Saddle menu shows.
+	 * Printed only for users who can see the menu.
 	 */
 	public static function menu_styles() {
 		if ( ! current_user_can( 'manage_options' ) ) {
@@ -84,7 +84,7 @@ class Saddle_Settings {
 	}
 
 	/**
-	 * Keep AI apps, Services, Context and Settings last in the Saddle menu.
+	 * Keep Agent setup, Context and Settings last in the Saddle menu.
 	 *
 	 * A sibling that adds its own submenu (Saddle Rank does, at priority 20)
 	 * lands after whatever is already there. The modules belong between Dashboard
@@ -103,7 +103,7 @@ class Saddle_Settings {
 		}
 
 		$areas = Saddle_Modules::areas();
-		$last  = array( $areas['connections']['slug'], $areas['services']['slug'], $areas['context']['slug'], $areas['settings']['slug'] );
+		$last  = array( $areas['connections']['slug'], $areas['context']['slug'], $areas['settings']['slug'] );
 		$head  = array();
 		$tail  = array();
 
@@ -132,18 +132,19 @@ class Saddle_Settings {
 
 	/**
 	 * Permissions was a tab of Connections until #285 and is gone: access is
-	 * chosen per app on AI apps. An old link to it
-	 * (`page=saddle-connections&tab=permissions`) goes to AI apps, once,
-	 * before anything is drawn.
+	 * chosen per app on Agent setup. An old link to it
+	 * (`page=saddle-connections&tab=permissions`) goes to Agent setup, once,
+	 * before anything is drawn. Services was a page until #369: WordPress
+	 * refuses an address it no longer knows before `admin_init`, so this also
+	 * runs on `admin_page_access_denied` and sends it to Settings.
 	 */
 	public static function redirect_legacy() {
 		// phpcs:disable WordPress.Security.NonceVerification.Recommended -- Reading which page was asked for; nothing is changed.
 		$page = isset( $_GET['page'] ) ? sanitize_key( wp_unslash( (string) $_GET['page'] ) ) : '';
 		$tab  = isset( $_GET['tab'] ) ? sanitize_key( wp_unslash( (string) $_GET['tab'] ) ) : '';
-		$part = isset( $_GET['section'] ) ? sanitize_key( wp_unslash( (string) $_GET['section'] ) ) : '';
 		// phpcs:enable WordPress.Security.NonceVerification.Recommended
 
-		$target = self::legacy_target( $page, $tab, $part );
+		$target = self::legacy_target( $page, $tab );
 		if ( '' !== $target ) {
 			wp_safe_redirect( $target );
 			exit;
@@ -155,17 +156,17 @@ class Saddle_Settings {
 	 *
 	 * @param string $page `admin.php?page=` value.
 	 * @param string $tab  `&tab=` value.
-	 * @param string $section `&section=` value.
 	 * @return string
 	 */
-	public static function legacy_target( $page, $tab, $section = '' ) {
+	public static function legacy_target( $page, $tab ) {
 		if ( 'saddle-connections' === $page && 'permissions' === $tab ) {
 			return Saddle_Modules::url( 'connections' );
 		}
 
-		// Services was a section of Settings until #291.
-		if ( 'saddle-settings' === $page && 'services' === $section ) {
-			return Saddle_Modules::url( 'services' );
+		// Services was a page from #291 to #369: its accounts and add-on
+		// switches are on Settings now.
+		if ( 'saddle-services' === $page ) {
+			return add_query_arg( 'section', 'services', Saddle_Modules::url( 'settings' ) );
 		}
 
 		return '';
@@ -368,6 +369,49 @@ class Saddle_Settings {
 	}
 
 	/**
+	 * Saddle Analytics, for the welcome's question and Home's Add-ons (#367):
+	 * whether it is on, installed but off, or missing, and whether this owner
+	 * may add it from Saddle's pages.
+	 *
+	 * The page adds it through WordPress's own plugins REST endpoint
+	 * (`POST /wp/v2/plugins`), signed in as the owner, exactly as the block
+	 * directory installs a block: WordPress downloads the package
+	 * WordPress.org names. Saddle writes no file, and a Saddle key cannot
+	 * reach that route. Never offered on a network, where installing is the
+	 * network admin's.
+	 *
+	 * @return array { state: active|inactive|missing, canAdd: bool, url: string, manualUrl: string }
+	 */
+	private static function analytics_offer() {
+		$file = 'saddle-analytics/saddle-analytics.php';
+		if ( ! function_exists( 'is_plugin_active' ) ) {
+			require_once ABSPATH . 'wp-admin/includes/plugin.php';
+		}
+		if ( is_plugin_active( $file ) ) {
+			$state = 'active';
+		} elseif ( file_exists( WP_PLUGIN_DIR . '/' . $file ) ) {
+			$state = 'inactive';
+		} else {
+			$state = 'missing';
+		}
+		$allowed = ! is_multisite()
+			&& current_user_can( 'activate_plugins' )
+			&& ( 'missing' !== $state || current_user_can( 'install_plugins' ) );
+
+		return array(
+			'state'     => $state,
+			'canAdd'    => 'active' !== $state && $allowed,
+			'url'       => esc_url_raw( admin_url( 'admin.php?page=saddle-analytics' ) ),
+			// Where the owner can do it by hand when the page can't.
+			'manualUrl' => esc_url_raw(
+				'missing' === $state
+					? admin_url( 'plugin-install.php?s=saddle-analytics&tab=search&type=term' )
+					: admin_url( 'plugins.php' )
+			),
+		);
+	}
+
+	/**
 	 * Enqueue the built React bundle on the Saddle page only.
 	 *
 	 * @param string $hook_suffix Current admin page hook.
@@ -523,6 +567,9 @@ class Saddle_Settings {
 					'areas'        => self::areas_for_app(),
 					// The notices for this page and tab, most severe first.
 					'notices'      => Saddle_Notices::for_screen( 'saddle', $area . '/' . $tab ),
+					// Saddle Analytics: on, off or missing, and whether this
+					// owner may add it here (the welcome, Home's Add-ons).
+					'analytics'    => self::analytics_offer(),
 				)
 			) . ';',
 			'before'
