@@ -882,34 +882,13 @@ body.saddle-admin-page {
 }
 
 /* ---------- Agent setup (#369, after Saddle Cloud's) ---------- */
-// The address on top, the connected apps, then every app down the side
-// with the chosen one's steps beside it. Nothing opens in a drawer.
+// The two ways to connect on top, every app down the side with the chosen
+// one's steps beside it once "Connect this site" opens them, then the
+// connected apps. Nothing opens in a drawer.
 .saddle-setup {
 	display: grid;
 	grid-template-columns: minmax( 0, 1fr );
 	gap: var( --pp-space-5 );
-}
-
-.saddle-setup__intro-head {
-	display: flex;
-	flex-wrap: wrap;
-	align-items: center;
-	justify-content: space-between;
-	gap: var( --pp-space-4 ) var( --pp-space-8 );
-}
-
-.saddle-setup__intro-text {
-	display: grid;
-	flex: 1 1 320px;
-	gap: var( --pp-space-1 );
-	min-width: 0;
-}
-
-.saddle-setup__lede {
-	margin: 0;
-	font-size: var( --s-text );
-	line-height: 1.55;
-	color: var( --s-fg-subtle );
 }
 
 // A few app logos on white discs, overlapping.
@@ -937,41 +916,13 @@ body.saddle-admin-page {
 	}
 }
 
-.saddle-setup__address {
-	display: grid;
-	gap: var( --pp-space-2 );
-}
-
-.saddle-setup__address-label {
-	font-size: var( --s-text );
-	font-weight: 600;
-	color: var( --s-fg );
-}
-
-// An address in a soft field with Copy at its end, Cloud's CopyField.
-.saddle-copy-field {
-	display: flex;
-	align-items: center;
-	gap: var( --pp-space-3 );
-	min-width: 0;
-	padding: var( --pp-space-2 ) var( --pp-space-2 ) var( --pp-space-2 )
-		var( --pp-space-3 );
-	border-radius: 10px;
-	background: var( --pp-n-50 );
-
-	code {
-		flex: 1 1 auto;
-		min-width: 0;
-		margin: 0;
-		padding: 0;
-		background: none;
-		font-size: var( --s-text );
-		overflow-wrap: anywhere;
-	}
-}
-
 // The apps down the side, the steps beside them; on a phone the apps scroll
 // in one row above the steps.
+// "Connect this site" scrolls here; the header band stays clear of it.
+.saddle-setup__site {
+	scroll-margin-block-start: 56px;
+}
+
 .saddle-setup__picker {
 	display: grid;
 	grid-template-columns: minmax( 0, 1fr );
@@ -1516,6 +1467,7 @@ body.saddle-admin-page {
 			padding-inline-start: 14px;
 			color: var( --s-fg-muted );
 		}
+
 	}
 
 	// The access choice: three answers, each with its one-line hint.
@@ -2360,6 +2312,34 @@ body.saddle-admin-page {
 	min-width: 148px;
 }
 
+// Run without asking, under a Manage-the-site agent's name: the switch and
+// its name on one line, what it does under them. Inside the row's
+// description, so every part is inline and set to display here.
+.saddle-apps__trust {
+	display: grid;
+	gap: 4px;
+	max-width: 560px;
+	margin-top: var( --pp-space-2 );
+}
+
+.saddle-apps__trust-row {
+	display: inline-flex;
+	align-items: center;
+	gap: var( --pp-space-2 );
+}
+
+.saddle-apps__trust-label {
+	font-size: var( --pp-text-sm );
+	font-weight: 500;
+	color: var( --pp-text );
+	cursor: pointer;
+}
+
+.saddle-apps__trust-help {
+	color: var( --s-fg-muted );
+	line-height: 1.5;
+}
+
 // The access list explains itself: each role's name, and under it one line
 // on what it adds. The closed box shows the name only. The list is portaled,
 // so these rules can't sit under `.saddle-apps`.
@@ -2768,7 +2748,98 @@ body.saddle-admin-page {
 	margin-top: 8px;
 }
 
-/* ---------- Get Pro (#373) ---------- */
+/* ---------- The two ways to connect (2026-11-06) ---------- */
+// Saddle Cloud for all your sites, or just this site: two cards of the same
+// size side by side, stacked when narrow, each with its one button at the
+// foot so the two line up. On Agent setup they sit flat on the soft grey
+// inside one white card, under its heading and a few agent logos; in the
+// welcome, where there is no card around them, each is a white card.
+.saddle-ways__head {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: var( --pp-space-3 ) var( --pp-space-6 );
+}
+
+.saddle-ways__cards {
+	display: grid;
+	grid-template-columns: repeat( auto-fit, minmax( 240px, 1fr ) );
+	gap: var( --pp-space-3 );
+}
+
+.saddle-way {
+	display: flex;
+	flex-direction: column;
+	gap: var( --pp-space-1 );
+	min-width: 0;
+	padding: var( --pp-space-5 );
+	border-radius: var( --s-radius-card );
+	background: var( --pp-n-50 );
+
+	@media ( max-width: 600px ) {
+		padding: var( --pp-space-4 );
+	}
+}
+
+.saddle-ways--bare .saddle-way {
+	background: var( --s-bg );
+	box-shadow: var( --s-card-edge );
+}
+
+.saddle-way__top {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: var( --pp-space-2 );
+	margin-block-end: var( --pp-space-3 );
+}
+
+.saddle-way__name {
+	margin: 0;
+	font-size: var( --s-text-title );
+	font-weight: 600;
+	line-height: 1.4;
+	color: var( --s-fg );
+}
+
+.saddle-way__text p {
+	margin: 0;
+	font-size: var( --s-text );
+	line-height: 1.55;
+	color: var( --s-fg-subtle );
+	text-wrap: pretty;
+}
+
+// The button, or "Connected to Saddle Cloud", at the foot. Its height is
+// kept while Saddle looks whether Cloud is connected, so nothing jumps.
+.saddle-way__action {
+	display: flex;
+	align-items: center;
+	min-block-size: 36px;
+	margin-block-start: auto;
+	padding-block-start: var( --pp-space-4 );
+}
+
+.saddle-way__done {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	margin: 0;
+	font-size: var( --s-text );
+	font-weight: 600;
+	color: var( --saddle-pop-mint-ink );
+}
+
+// In the welcome the cards are Saddle's answer choices, under its line,
+// where the quick replies go.
+.saddle-chat__ways {
+	margin-block: 12px 8px;
+	padding-inline-start: 40px;
+	animation: saddle-step-in 0.28s var( --s-ease ) both;
+}
+
+/* ---------- Get Premium (#373) ---------- */
 // Centred: a heading, one line and the sites picker; the plans as one table
 // of three cards whose rows line up (subgrid); four short answers. Pro wears
 // the crown, a soft pink wash and a lifted shadow.
@@ -2801,20 +2872,22 @@ body.saddle-admin-page {
 	color: var( --s-fg-subtle );
 }
 
-.saddle-plans__sizes {
-	margin-block-start: var( --pp-space-3 );
-}
-
-// Six rows per plan: head, price, billed, button, numbers, what it adds.
+// Six rows per plan: head, price, sites, button, numbers, what it adds.
+// Four plans: two by two on a mid screen, one row whose rows line up
+// (subgrid) on a wide one.
 .saddle-plans__table {
 	display: grid;
 	grid-template-columns: minmax( 0, 1fr );
 	gap: var( --pp-space-4 );
 
-	@media ( min-width: 900px ) {
-		grid-template-columns: repeat( 3, minmax( 0, 1fr ) );
+	@media ( min-width: 782px ) {
+		grid-template-columns: repeat( 2, minmax( 0, 1fr ) );
+	}
+
+	@media ( min-width: 1280px ) {
+		grid-template-columns: repeat( 4, minmax( 0, 1fr ) );
 		grid-template-rows: repeat( 6, auto );
-		column-gap: var( --pp-space-5 );
+		column-gap: var( --pp-space-4 );
 		row-gap: 0;
 	}
 }
@@ -2828,7 +2901,7 @@ body.saddle-admin-page {
 	border-radius: 16px;
 	box-shadow: var( --s-card-edge );
 
-	@media ( min-width: 900px ) {
+	@media ( min-width: 1280px ) {
 		grid-row: span 6;
 		grid-template-rows: subgrid;
 		gap: 0;

@@ -5,15 +5,24 @@
  * time. The owner answers with quick replies, which then show as the owner's
  * own messages. Saddle reads the site before it asks anything, connects the
  * owner's AI, proves the connection with a read-only prompt, and only then
- * asks how much the app may do.
+ * asks how much the agent may do.
  *
- * Steps: the site read (0), which AI (app), connect, try it, and how much it
- * may do (choose). The step is stored with each change, so a reload rebuilds
- * the conversation up to where the owner was. "Skip for now" leaves the app
- * at Read only: only the owner's pick on the last step ever raises it, and
- * only for the app that was just connected (#285). After that pick, while
- * Saddle Analytics is not on and the owner may add it, one more question
- * offers it (#367); it is part of the last step, not a stored step.
+ * Steps: the site read (0), how to connect and which AI (agent), connect,
+ * try it, and how much it may do (choose). The step is stored with each
+ * change, so a reload rebuilds the conversation up to where the owner was.
+ * "Skip for now" leaves the agent at Read only: only the owner's pick on the
+ * last step ever raises it, and only for the agent that was just connected
+ * (#285). After that pick, while Saddle Analytics is not on and the owner may
+ * add it, one more question offers it (#367); it is part of the last step,
+ * not a stored step.
+ *
+ * The agent step starts with the two ways to connect (2026-11-06,
+ * ConnectWays): Saddle Cloud for all your sites, or just this site. Saddle
+ * Cloud is a plain link in a new tab; the welcome then ends there (the
+ * Analytics question, then Finish), since Cloud's own access is chosen on
+ * this site's Allow screen. "Connect this site" asks which AI, and the rest
+ * follows. Which way was picked is not stored: a reload on the agent step
+ * shows both ways again.
  */
 import { useState, useEffect, useRef } from '@wordpress/element';
 import {
@@ -27,6 +36,7 @@ import { __, _n, sprintf } from '@wordpress/i18n';
 import { api, connectionPath } from '../api';
 import { addAnalytics, addError, analyticsOffer } from '../analytics-addon';
 import ConnectWizard from './ConnectWizard';
+import ConnectWays from './ConnectWays';
 import WaitingLine from './WaitingLine';
 import { APPS } from '../connect-apps';
 import { createPulse } from '../pulse';
@@ -47,7 +57,7 @@ import { AppLogo, BrandMark, appKeyFromLabel } from './icons';
 // Time between Saddle's lines, so each one can be read as it lands.
 const BEAT = 900;
 
-// The apps offered first; "More…" shows the rest.
+// The agents offered first; "More…" shows the rest.
 const FIRST_APPS = [ 'claude', 'chatgpt', 'claude-code', 'codex', 'cursor' ];
 
 const SEO_NAMES = {
@@ -167,7 +177,7 @@ const PATIENCE = 120000;
 const TRY_SETTLE = 6000;
 
 // WordPress.org's Live Preview runs the whole site in the visitor's browser,
-// where no AI app can reach it.
+// where no AI agent can reach it.
 const IN_PREVIEW = isBrowserPreview( window.location.hostname );
 
 const appMeta = ( key ) => APPS.find( ( a ) => a.key === key );
@@ -245,10 +255,10 @@ function Done( { children } ) {
 }
 
 /**
- * Which AI: the common apps as quick replies, and "More…" for the rest.
+ * Which AI: the common agents as quick replies, and "More…" for the rest.
  *
  * @param {Object}   props
- * @param {Function} props.onPick Called with an app key.
+ * @param {Function} props.onPick Called with an agent key.
  */
 function AppChips( { onPick } ) {
 	const [ more, setMore ] = useState( false );
@@ -319,7 +329,7 @@ function TryIt( { app, look, onDone } ) {
 		<Say>
 			<p>
 				{ sprintf(
-					/* translators: %s: the app name. */
+					/* translators: %s: the agent name. */
 					__( 'Let’s try it. Paste this into %s:', 'saddle' ),
 					label
 				) }
@@ -340,7 +350,7 @@ function TryIt( { app, look, onDone } ) {
 					} )
 				}
 				initialText={ sprintf(
-					/* translators: %s: the app name. */
+					/* translators: %s: the agent name. */
 					__( 'Waiting for %s to ask me something…', 'saddle' ),
 					label
 				) }
@@ -450,7 +460,7 @@ function Choose( { app, connectionId, tier, onTierSaved, onChosen } ) {
 			<Say cont>
 				<p className="saddle-chat__muted">
 					{ sprintf(
-						/* translators: %s: the app name. */
+						/* translators: %s: the agent name. */
 						__( 'Checking what %s may do…', 'saddle' ),
 						label
 					) }
@@ -465,7 +475,7 @@ function Choose( { app, connectionId, tier, onTierSaved, onChosen } ) {
 				<p>
 					{ 'read' === current
 						? sprintf(
-								/* translators: %s: the app name. */
+								/* translators: %s: the agent name. */
 								__(
 									'Right now %s can only look. How much should it do?',
 									'saddle'
@@ -473,7 +483,7 @@ function Choose( { app, connectionId, tier, onTierSaved, onChosen } ) {
 								label
 						  )
 						: sprintf(
-								/* translators: %s: the app name. */
+								/* translators: %s: the agent name. */
 								__(
 									'%s can already do more than look. Keep it that way, or change it:',
 									'saddle'
@@ -491,7 +501,7 @@ function Choose( { app, connectionId, tier, onTierSaved, onChosen } ) {
 				className="saddle-chat__options"
 				role="group"
 				aria-label={ sprintf(
-					/* translators: %s: the app name. */
+					/* translators: %s: the agent name. */
 					__( 'What %s can do', 'saddle' ),
 					label
 				) }
@@ -530,7 +540,7 @@ function endLine( role, label ) {
 	switch ( role ) {
 		case 'write':
 			return sprintf(
-				/* translators: %s: the app name. */
+				/* translators: %s: the agent name. */
 				__(
 					'Done. %s can now draft and edit your content. Anything big still waits for your OK, and every change shows up on Overview.',
 					'saddle'
@@ -539,7 +549,7 @@ function endLine( role, label ) {
 			);
 		case 'admin':
 			return sprintf(
-				/* translators: %s: the app name. */
+				/* translators: %s: the agent name. */
 				__(
 					'Done. %s can now help run the site. Anything big still waits for your OK, and every change shows up on Overview.',
 					'saddle'
@@ -548,7 +558,7 @@ function endLine( role, label ) {
 			);
 		default:
 			return sprintf(
-				/* translators: %s: the app name. */
+				/* translators: %s: the agent name. */
 				__(
 					'Done. %s can look around, and you can give it more on Saddle → Agent setup any time.',
 					'saddle'
@@ -559,15 +569,15 @@ function endLine( role, label ) {
 }
 
 /**
- * One more question after the access choice (#367): visitor stats. Yes adds
- * Saddle Analytics from WordPress.org and turns it on without leaving the
- * page (see analytics-addon.js). Whatever the answer, the Finish button
- * follows it.
+ * One more question after the access choice, or after Saddle Cloud was
+ * opened (#367): visitor stats. Yes adds Saddle Analytics from WordPress.org
+ * and turns it on without leaving the page (see analytics-addon.js).
+ * Whatever the answer, what comes next (the Finish button) follows it.
  *
  * @param {Object} props
- * @param {*}      props.finish The Finish button, drawn once answered.
+ * @param {*}      props.next What follows, drawn once answered.
  */
-function AnalyticsQuestion( { finish } ) {
+function AnalyticsQuestion( { next } ) {
 	const reduced = useReducedMotion();
 	const [ offer ] = useState( analyticsOffer );
 	// '' until answered, then 'yes' or 'no'.
@@ -670,7 +680,6 @@ function AnalyticsQuestion( { finish } ) {
 							'saddle'
 						) }
 					</p>
-					{ finish }
 				</Say>
 			) }
 
@@ -686,7 +695,6 @@ function AnalyticsQuestion( { finish } ) {
 							{ __( 'Open Plugins', 'saddle' ) }
 						</a>
 					</p>
-					{ finish }
 				</Say>
 			) }
 
@@ -703,9 +711,10 @@ function AnalyticsQuestion( { finish } ) {
 									'saddle'
 							  ) }
 					</p>
-					{ finish }
 				</Say>
 			) }
+			{ ( 'added' === phase || 'failed' === phase || 'no' === answer ) &&
+				next }
 			<div ref={ end } />
 		</>
 	);
@@ -762,8 +771,18 @@ export default function FirstRun( {
 	const [ tried, setTried ] = useState( null );
 	// The owner's answer to the last question, once saved.
 	const [ chosen, setChosen ] = useState( '' );
-	// Whether the end offers Saddle Analytics, as the page first knew it.
-	const [ askAnalytics ] = useState( () => analyticsOffer().canAdd );
+	// How the owner connects: '' until a way is picked, then 'cloud' (Saddle
+	// Cloud opened in a new tab) or 'site'. A stored step past the agent
+	// step can only have come through 'site'.
+	const [ way, setWay ] = useState(
+		'read' === resumed.current || 'app' === resumed.current ? '' : 'site'
+	);
+	// Whether the end offers Saddle Analytics, as the page knew it when the
+	// owner picked a way to connect: added on one way's end, it is not
+	// offered again on the other's.
+	const [ askAnalytics, setAskAnalytics ] = useState(
+		() => analyticsOffer().canAdd
+	);
 	// The newest part of the conversation, kept in view the way a chat is.
 	const newest = useRef( null );
 	const pulseForConnect = useRef( null );
@@ -786,7 +805,7 @@ export default function FirstRun( {
 			'saddle'
 		),
 		...( look ? lookLines( look ) : [] ),
-		__( 'Which AI do you use?', 'saddle' ),
+		__( 'Let’s connect your AI agent. There are two ways:', 'saddle' ),
 	];
 	// The hello needs nothing; the rest waits for the site read.
 	const available = ready ? intro.length : 1;
@@ -824,7 +843,7 @@ export default function FirstRun( {
 				block: 'nearest',
 			} );
 		}
-	}, [ shown, step, chosen, reduced ] );
+	}, [ shown, step, chosen, way, reduced ] );
 
 	const goTo = ( next, extra = {} ) => {
 		setStep( next );
@@ -834,6 +853,13 @@ export default function FirstRun( {
 	const pick = ( key ) => {
 		setApp( key );
 		goTo( 'connect', { app: key } );
+	};
+
+	const pickWay = ( next ) => {
+		if ( next !== way ) {
+			setAskAnalytics( analyticsOffer().canAdd );
+			setWay( next );
+		}
 	};
 
 	const skip = () => {
@@ -857,6 +883,13 @@ export default function FirstRun( {
 			</Button>
 		</div>
 	);
+	// The welcome's end: the Analytics question while it may be offered,
+	// then Finish.
+	const ending = askAnalytics ? (
+		<AnalyticsQuestion next={ <Say cont>{ finishButton }</Say> } />
+	) : (
+		<Say cont>{ finishButton }</Say>
+	);
 
 	const renderWaiting = ( {
 		app: appKey,
@@ -879,7 +912,7 @@ export default function FirstRun( {
 			};
 		}
 		const attempt = pulseForConnect.current;
-		// The checks say nothing has reached the site. Once the app has asked
+		// The checks say nothing has reached the site. Once the agent has asked
 		// to connect, that is no longer true.
 		const slow = () => {
 			if ( 'waiting' === attempt.phase && onSlow ) {
@@ -904,7 +937,7 @@ export default function FirstRun( {
 					} )
 				}
 				initialText={ sprintf(
-					/* translators: %s: the app name. */
+					/* translators: %s: the agent name. */
 					__( 'I’ll know the moment %s connects…', 'saddle' ),
 					appLabel
 				) }
@@ -945,7 +978,33 @@ export default function FirstRun( {
 				{ moreIntro && ! instant && <Say cont={ shown > 0 } typing /> }
 
 				<div ref={ 'read' === step ? undefined : newest } key={ step }>
-					{ 'app' === step && <AppChips onPick={ pick } /> }
+					{ 'app' === step && 'site' !== way && (
+						<>
+							<div className="saddle-chat__ways">
+								<ConnectWays
+									heading={ false }
+									onSite={ () => pickWay( 'site' ) }
+									onCloud={ () => pickWay( 'cloud' ) }
+								/>
+							</div>
+							{ 'cloud' === way && ending }
+						</>
+					) }
+
+					{ 'site' === way && ( 'app' === step || afterApp ) && (
+						<>
+							<You>{ __( 'Just this site', 'saddle' ) }</You>
+							<Say>
+								<p>
+									{ __( 'Which AI do you use?', 'saddle' ) }
+								</p>
+							</Say>
+						</>
+					) }
+
+					{ 'app' === step && 'site' === way && (
+						<AppChips onPick={ pick } />
+					) }
 
 					{ afterApp && label && (
 						<You>
@@ -958,7 +1017,7 @@ export default function FirstRun( {
 						<Say>
 							<p>
 								{ sprintf(
-									/* translators: %s: the app name. */
+									/* translators: %s: the agent name. */
 									__( 'Let’s connect %s.', 'saddle' ),
 									label
 								) }
@@ -970,7 +1029,7 @@ export default function FirstRun( {
 										'saddle'
 									) }
 									description={ __(
-										'So no AI app can connect to it. To connect one, install Saddle on your own site.',
+										'So no AI agent can connect to it. To connect one, install Saddle on your own site.',
 										'saddle'
 									) }
 								>
@@ -1000,7 +1059,7 @@ export default function FirstRun( {
 						<Say>
 							<Done>
 								{ sprintf(
-									/* translators: %s: the app name. */
+									/* translators: %s: the agent name. */
 									__( '%s is connected.', 'saddle' ),
 									label
 								) }
@@ -1047,11 +1106,8 @@ export default function FirstRun( {
 							<You>{ role.label }</You>
 							<Say>
 								<p>{ endLine( chosen, label ) }</p>
-								{ ! askAnalytics && finishButton }
 							</Say>
-							{ askAnalytics && (
-								<AnalyticsQuestion finish={ finishButton } />
-							) }
+							{ ending }
 						</>
 					) }
 				</div>

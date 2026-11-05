@@ -1,9 +1,9 @@
 <?php
 /**
- * Plugin Name:       Saddle
+ * Plugin Name:       Saddle – Build, Rank & Grow Your Website with AI
  * Plugin URI:        https://saddle.to
- * Description:       Let Claude, ChatGPT and Cursor work on your site through MCP. Each app starts read-only, and every delete asks you first.
- * Version:           1.6.3
+ * Description:       Let Claude, ChatGPT and Cursor work on your site through MCP. Each agent starts read-only, and every delete asks you first.
+ * Version:           1.7.0
  * Requires at least: 6.9
  * Requires PHP:      7.4
  * Author:            PlugPress
@@ -18,7 +18,7 @@
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'SADDLE_VERSION', '1.6.3' );
+define( 'SADDLE_VERSION', '1.7.0' );
 define( 'SADDLE_FILE', __FILE__ );
 define( 'SADDLE_DIR', plugin_dir_path( __FILE__ ) );
 define( 'SADDLE_URL', plugin_dir_url( __FILE__ ) );
@@ -107,6 +107,7 @@ require_once SADDLE_DIR . 'includes/preview/class-saddle-preview.php';
 require_once SADDLE_DIR . 'includes/verify/class-saddle-verify.php';
 require_once SADDLE_DIR . 'includes/class-saddle-capabilities.php';
 require_once SADDLE_DIR . 'includes/class-saddle-access.php';
+require_once SADDLE_DIR . 'includes/class-saddle-run-without-asking.php';
 require_once SADDLE_DIR . 'includes/class-saddle-approval.php';
 require_once SADDLE_DIR . 'includes/class-saddle-records.php';
 require_once SADDLE_DIR . 'includes/class-saddle-context.php';
@@ -309,12 +310,14 @@ final class Saddle {
 		// exists alongside Application Passwords rather than replacing them.
 		Saddle_OAuth::register();
 
-		// The connection registry: which app each credential is, and whether it
+		// The connection registry: which agent each credential is, and whether it
 		// has made its first tool call. Observes the MCP route on either
 		// transport, and forgets a credential when it is revoked.
 		Saddle_Connections::register();
 		// Per-app access roles: the migration and the key clean-up.
 		Saddle_Access::register();
+		// Run without asking, per agent: the clean-up for a deleted key.
+		Saddle_Run_Without_Asking::register();
 		add_action( 'rest_api_init', array( 'Saddle_Connections_REST', 'register_routes' ) );
 		add_action( 'rest_api_init', array( 'Saddle_Approvals_REST', 'register_routes' ) );
 		add_action( 'rest_api_init', array( 'Saddle_Tool_Modes_REST', 'register_routes' ) );
@@ -614,9 +617,12 @@ final class Saddle {
 		// A queued update run must not fire while Saddle is inactive. The run
 		// records stay (uninstall removes them).
 		wp_clear_scheduled_hook( Saddle_Update_Runner::HOOK );
+		// The weekly insight update waits too; admin_init schedules it again
+		// after reactivation if the owner still shares site info.
+		wp_clear_scheduled_hook( 'plugpress_insight_weekly' );
 
 		// Nothing confines Saddle's keys while it is off, so they go now and
-		// apps connect again after reactivation (#319).
+		// agents connect again after reactivation (#319).
 		Saddle_Connection::revoke_issued_keys();
 	}
 }
@@ -625,3 +631,20 @@ register_activation_hook( __FILE__, array( 'Saddle', 'activate' ) );
 register_deactivation_hook( __FILE__, array( 'Saddle', 'deactivate' ) );
 
 Saddle::init();
+
+// PlugPress Insight: the card on Overview (site info, Saddle news) and quick
+// feedback on Deactivate. Nothing leaves the site until the owner clicks
+// Allow, Subscribe or Send and deactivate.
+require_once SADDLE_DIR . 'includes/insight/insight.php';
+plugpress_insight(
+	array(
+		'file'    => __FILE__,
+		'product' => 'saddle',
+		'brand'   => 'Saddle',
+		'name'    => 'Saddle',
+		'version' => SADDLE_VERSION,
+		'page'    => 'saddle',
+		// Overview's and the add-ons' first card; not on the welcome.
+		'slot'    => '.saddle-app .pp-content:has(> .saddle-tabpane)',
+	)
+);
