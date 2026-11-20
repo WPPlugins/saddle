@@ -3,7 +3,7 @@
  * Plugin Name:       SaddleWP – MCP Server to Build, Rank & Grow Your Site with Claude, ChatGPT & Cursor
  * Plugin URI:        https://saddle.to
  * Description:       The MCP server for WordPress. Claude, ChatGPT or Cursor build pages, fix SEO and run updates on your site. Each agent starts read-only.
- * Version:           1.7.6
+ * Version:           1.7.7
  * Requires at least: 6.9
  * Requires PHP:      7.4
  * Author:            PlugPress
@@ -18,7 +18,7 @@
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'SADDLE_VERSION', '1.7.6' );
+define( 'SADDLE_VERSION', '1.7.7' );
 define( 'SADDLE_FILE', __FILE__ );
 define( 'SADDLE_DIR', plugin_dir_path( __FILE__ ) );
 define( 'SADDLE_URL', plugin_dir_url( __FILE__ ) );
@@ -75,6 +75,8 @@ function saddle_autoload_agent_classes( $class_name ) {
 			'Saddle_Divi_Setting_Values'           => 'includes/builders/divi/class-saddle-divi-setting-values.php',
 			'Saddle_Divi_Catalog'                  => 'includes/builders/divi/class-saddle-divi-catalog.php',
 			'Saddle_Divi_Module_Notes'             => 'includes/builders/divi/class-saddle-divi-module-notes.php',
+			'Saddle_Divi_Module_Guide'             => 'includes/builders/divi/class-saddle-divi-module-guide.php',
+			'Saddle_Divi_Node_Check'               => 'includes/builders/divi/class-saddle-divi-node-check.php',
 			'Saddle_Divi_Tokens'                   => 'includes/builders/divi/class-saddle-divi-tokens.php',
 			'Saddle_Divi_Echo_Traps'               => 'includes/builders/divi/class-saddle-divi-echo-traps.php',
 			'Saddle_Divi_Echo_Attrs'               => 'includes/builders/divi/class-saddle-divi-echo-attrs.php',
@@ -90,6 +92,10 @@ function saddle_autoload_agent_classes( $class_name ) {
 			'Saddle_Divi_Text_Facts'               => 'includes/builders/divi/class-saddle-divi-text-facts.php',
 			'Saddle_Divi_Interactions'             => 'includes/builders/divi/class-saddle-divi-interactions.php',
 			'Saddle_Divi_Rendered_Page'            => 'includes/builders/divi/class-saddle-divi-rendered-page.php',
+			'Saddle_Divi_Module_Examples'          => 'includes/builders/divi/class-saddle-divi-module-examples.php',
+			'Saddle_Divi_Site_Style'               => 'includes/builders/divi/class-saddle-divi-site-style.php',
+			'Saddle_Divi_Style_Tally'              => 'includes/builders/divi/class-saddle-divi-style-tally.php',
+			'Saddle_Divi_Style_Values'             => 'includes/builders/divi/class-saddle-divi-style-values.php',
 			'Saddle_Lint_Rule_One_Main_Action'     => 'includes/lint/rules/class-rule-one-main-action.php',
 			'Saddle_Lint_Rule_Font_Families'       => 'includes/lint/rules/class-rule-font-families.php',
 			'Saddle_Lint_Rule_Button_Hover'        => 'includes/lint/rules/class-rule-button-hover.php',
@@ -214,6 +220,7 @@ require_once SADDLE_DIR . 'includes/integrations/class-saddle-seo-skills.php';
 require_once SADDLE_DIR . 'includes/class-saddle-mcp.php';
 require_once SADDLE_DIR . 'includes/class-saddle-mcp-diagnostics.php';
 require_once SADDLE_DIR . 'includes/class-saddle-connections.php';
+require_once SADDLE_DIR . 'includes/class-saddle-upload-link.php';
 require_once SADDLE_DIR . 'includes/class-saddle-connection-apps.php';
 require_once SADDLE_DIR . 'includes/class-saddle-plugin-folder.php';
 
@@ -339,6 +346,8 @@ final class Saddle {
 		Saddle_Notices_Admin::register();
 		add_action( 'rest_api_init', array( 'Saddle_Connection', 'register_routes' ) );
 		add_action( 'rest_api_init', array( 'Saddle_MCP_Diagnostics', 'register_routes' ) );
+		// The address a single-use upload link points at (#412).
+		Saddle_Upload_Link::register();
 		add_action( 'init', array( 'Saddle_Unsplash', 'register_taxonomy' ) );
 		Saddle_Unsplash::register_admin_hooks();
 		// Unsplash in Settings → Connectors, where core has the registry.
@@ -371,6 +380,11 @@ final class Saddle {
 		add_action( 'upgrader_process_complete', array( 'Saddle_Divi_Schema', 'flush_index' ) );
 		add_action( 'saddle_flush_cache', array( 'Saddle_Divi_Schema', 'flush_index' ) );
 		add_action( 'saddle_flush_cache', array( 'Saddle_Divi_Bundle', 'flush' ) );
+		// The site style summary is keyed by the pages it read, the global
+		// colors and the versions; a saved Divi page or an update clears it.
+		add_action( 'save_post', array( 'Saddle_Divi_Site_Style', 'saved' ), 10, 2 );
+		add_action( 'upgrader_process_complete', array( 'Saddle_Divi_Site_Style', 'flush' ) );
+		add_action( 'saddle_flush_cache', array( 'Saddle_Divi_Site_Style', 'flush' ) );
 
 		// OAuth 2.1 authorization server. Off by default; Saddle_OAuth::register()
 		// wires only the bearer resolver and the 401 challenge until the owner

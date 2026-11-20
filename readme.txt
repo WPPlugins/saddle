@@ -4,7 +4,7 @@ Tags: mcp, ai, seo, chatgpt, claude
 Requires at least: 6.9
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 1.7.6
+Stable tag: 1.7.7
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -75,7 +75,7 @@ Add the same address to Cursor, VS Code, Codex or Gemini CLI. There is a guide f
 = Content =
 * Posts and pages: Create, edit and delete posts and pages.
 * Custom content types: Work with the post types your plugins and theme add, such as products, events or docs.
-* Media: Upload images from a URL and edit their details.
+* Media: Upload images and files from a URL or from your computer, and edit their details.
 * Categories, tags and search: Create categories and tags, and find any post, page or media item.
 * Menus: Create a menu, add, rename, move and remove its items, and choose which menu shows in each theme location.
 * Users: List users and read their profiles.
@@ -251,6 +251,15 @@ The WordPress.org version never checks for its own updates. The version from plu
 6. Welcome: SaddleWP looks around your site and helps you connect your first AI agent.
 
 == Changelog ==
+
+= 1.7.7 =
+* New: Your AI agent can upload a file from your computer. It asks SaddleWP for a link that works once, for ten minutes, and sends the file to it. Before, an upload needed a public web address.
+* New: On a Divi site, your AI agent can see how your own pages already use a module, such as a flip card or a pricing table, and reuse those settings and styles on a new page.
+* New: On a Divi site, your AI agent gets a short summary of how your own pages look before it designs a new one: the colors, section spacing, heading sizes, fonts, buttons and cards they use most, read from up to six published pages. Colors you set by hand count too, from section, card and other module backgrounds, so a new page matches the site, not Divi's defaults.
+* New: A Divi module pack can tell your AI agent what each of its modules is for, when to pick it, which settings matter most, and give one example. SaddleWP checks that the example would save and show as written, and leaves out one that would not.
+* Changed: The Docs link in SaddleWP's header opens the guides on saddle.to.
+* New: A PlugPress page in wp-admin shows the PlugPress plugins on this site, where to get help, and the site info switch. It sends nothing.
+* Fixed: The page check no longer reports white text on a dark Divi card as unreadable. When a module paints its own inner parts, such as a flip card's faces, an accordion toggle or a pricing band, the check no longer judges its text against the section behind it.
 
 = 1.7.6 =
 * Changed: A shorter plugin page on WordPress.org. The description, the list of external services and the questions say the same in fewer words. Nothing in the plugin itself changed.
