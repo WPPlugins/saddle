@@ -3,7 +3,7 @@
  * Plugin Name:       SaddleWP – MCP Server to Build, Rank & Grow Your Site with Claude, ChatGPT & Cursor
  * Plugin URI:        https://saddle.to
  * Description:       The MCP server for WordPress. Claude, ChatGPT or Cursor build pages, fix SEO and run updates on your site. Each agent starts read-only.
- * Version:           1.7.7
+ * Version:           1.7.9
  * Requires at least: 6.9
  * Requires PHP:      7.4
  * Author:            PlugPress
@@ -18,7 +18,7 @@
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'SADDLE_VERSION', '1.7.7' );
+define( 'SADDLE_VERSION', '1.7.9' );
 define( 'SADDLE_FILE', __FILE__ );
 define( 'SADDLE_DIR', plugin_dir_path( __FILE__ ) );
 define( 'SADDLE_URL', plugin_dir_url( __FILE__ ) );
@@ -214,6 +214,7 @@ require_once SADDLE_DIR . 'includes/integrations/yoast/class-saddle-yoast-schema
 require_once SADDLE_DIR . 'includes/integrations/rank-math/class-saddle-rank-math.php';
 require_once SADDLE_DIR . 'includes/integrations/rank-math/class-saddle-rank-math-seo.php';
 require_once SADDLE_DIR . 'includes/integrations/aioseo/class-saddle-aioseo.php';
+require_once SADDLE_DIR . 'includes/integrations/aioseo/class-saddle-aioseo-keywords.php';
 require_once SADDLE_DIR . 'includes/integrations/aioseo/class-saddle-aioseo-seo.php';
 require_once SADDLE_DIR . 'includes/integrations/woocommerce/class-saddle-wc.php';
 require_once SADDLE_DIR . 'includes/integrations/class-saddle-seo-skills.php';
