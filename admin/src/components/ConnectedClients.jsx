@@ -1,6 +1,6 @@
 /**
- * Agent setup → Connected (#285, #309; a soft card since #369): one row per
- * app that can reach the site.
+ * Agent setup → Connected (#285, #309; a plain block since #491): one row per
+ * app that can reach the site, its logo on the block.
  *
  * Each row is an app with its own access: a dropdown of Read only, Edit
  * content, Manage the site, changed on the spot (`POST
@@ -10,20 +10,16 @@
  * asking (2026-11-06, `POST /connections/{id}/run-without-asking`), off
  * until the owner turns it on and confirms. Keys and apps that signed in themselves are one list, from
  * the connection registry. With nothing connected the card is not drawn:
- * the apps and their steps below it are the page. The setup guide and a new
- * key show in those steps, not in a drawer. The endpoint test and server
- * health checks are their own collapsed section (ConnectionDetails), which
- * Settings → Advanced shows.
+ * the apps and their steps above it are the page. If the list can't load,
+ * the card says so with Try again, so it never reads as "no agents". The
+ * setup guide and a new key show in those steps, not in a drawer.
  */
-import { useState, useEffect } from '@wordpress/element';
-import apiFetch from '@wordpress/api-fetch';
+import { useEffect } from '@wordpress/element';
 import {
 	Button,
-	Collapsible,
+	Notice,
 	RowList,
 	Row,
-	Badge,
-	Snippet,
 	HelpTip,
 	Select,
 	Switch,
@@ -34,42 +30,29 @@ import {
 	useConfirm,
 	toast,
 } from '@plugpress/ui';
-import SectionHeader from './SectionHeader';
 import { __, sprintf } from '@wordpress/i18n';
 import { saddleData, api, connectionPath } from '../api';
 import { APPS } from '../connect-apps';
 import { metaLine } from '../apps-logic';
 import { useConnections } from './ConnectApps';
-import ConnectionHealth from './ConnectionHealth';
-import McpDiagnostics from './McpDiagnostics';
 import { AppLogo, appKeyFromLabel } from './icons';
 import { icons } from '../icons/kit';
-import { appTone } from '../home-logic';
-
-const MCP_URL = saddleData.mcpUrl || '';
 
 /**
- * The three roles, in the order the dropdown lists them. The words match
- * `Saddle_Access::labels()`; each `hint` is what that role adds, shown under
- * its name in the open list, so the choice explains itself where it is made.
+ * The three roles, in the order the dropdown lists them. Their names and
+ * hints come from the page (`saddleData.roles`, from `Saddle_Access::
+ * choices()`), the one source the Allow screen reads too. Each `hint` is what
+ * that role adds, shown under its name in the open list, so the choice
+ * explains itself where it is made. Without the page's words (a test), a
+ * role shows its key.
  */
-export const ROLES = [
-	{
-		key: 'read',
-		label: __( 'Read only', 'saddle' ),
-		hint: __( 'Looks at everything, changes nothing', 'saddle' ),
-	},
-	{
-		key: 'write',
-		label: __( 'Edit content', 'saddle' ),
-		hint: __( 'Posts, pages, media, menus and SEO', 'saddle' ),
-	},
-	{
-		key: 'admin',
-		label: __( 'Manage the site', 'saddle' ),
-		hint: __( 'Also plugins, themes, updates and settings', 'saddle' ),
-	},
-];
+export const ROLES = [ 'read', 'write', 'admin' ].map( ( key ) => {
+	const sent =
+		( Array.isArray( saddleData.roles ) ? saddleData.roles : [] ).find(
+			( r ) => r && r.key === key
+		) || {};
+	return { key, label: sent.label || key, hint: sent.hint || '' };
+} );
 
 // The open list shows each role's hint under its name; the closed box shows
 // the name only (the hint is hidden there in CSS).
@@ -87,16 +70,19 @@ const roleLabel = ( key ) =>
 	( ROLES.find( ( r ) => r.key === key ) || {} ).label || key;
 
 /**
- * What Run without asking does, under the switch and in its confirm.
+ * What Run without asking does, in the confirm that turning it on opens.
+ * Updates and installs have no undo (Saddle_Undo says why), so it never
+ * promises one.
  */
 const RUN_WITHOUT_ASKING_HELP = __(
-	'This agent’s changes and deletes run right away, with no preview and no OK from you. Deleted posts and pages go to the Trash. Every change is logged and can be undone in Logs.',
+	'This agent’s changes and deletes run right away, with no preview and no OK from you. Deleted posts and pages go to the Trash. Every change is logged. Updates and installs can’t be undone.',
 	'saddle'
 );
 
 /**
- * The Run without asking switch under a Manage-the-site agent's name. Plain
- * inline elements: it sits inside the row's description line.
+ * The Run without asking switch under a Manage-the-site agent's name: the
+ * switch, its name and a "?" with one line on what it does, on one line.
+ * Plain inline elements: it sits inside the row's description line.
  *
  * @param {Object}   props
  * @param {Object}   props.c        A row from GET /connections.
@@ -109,21 +95,21 @@ function RunWithoutAsking( { c, onChange } ) {
 	) }`;
 	return (
 		<span className="saddle-apps__trust">
-			<span className="saddle-apps__trust-row">
-				<Switch
-					id={ id }
-					size="sm"
-					checked={ !! c.run_without_asking }
-					onChange={ ( next ) => onChange( c, next ) }
-					aria-describedby={ `${ id }-help` }
-				/>
-				<label htmlFor={ id } className="saddle-apps__trust-label">
-					{ __( 'Run without asking', 'saddle' ) }
-				</label>
-			</span>
-			<span id={ `${ id }-help` } className="saddle-apps__trust-help">
-				{ RUN_WITHOUT_ASKING_HELP }
-			</span>
+			<Switch
+				id={ id }
+				size="sm"
+				checked={ !! c.run_without_asking }
+				onChange={ ( next ) => onChange( c, next ) }
+			/>
+			<label htmlFor={ id } className="saddle-apps__trust-label">
+				{ __( 'Run without asking', 'saddle' ) }
+			</label>
+			<HelpTip>
+				{ __(
+					'Changes and deletes run right away, with no preview and no OK from you.',
+					'saddle'
+				) }
+			</HelpTip>
 		</span>
 	);
 }
@@ -184,13 +170,9 @@ export default function Apps( {
 	// are connected (R10).
 	const connections = useConnections();
 	const { refresh } = connections;
-	// null until the list arrives; an empty list if it can't.
-	let rows = null;
-	if ( Array.isArray( connections.data ) ) {
-		rows = connections.data;
-	} else if ( 'error' === connections.phase ) {
-		rows = [];
-	}
+	// null until the list arrives, or if it can't.
+	const rows = Array.isArray( connections.data ) ? connections.data : null;
+	const failed = null === rows && 'error' === connections.phase;
 	const setRows = ( next ) => connections.mutate( next( rows || [] ) );
 
 	// A new key, a removed key, or the wizard closing changes `clients`.
@@ -367,33 +349,37 @@ export default function Apps( {
 			} );
 	};
 
-	// Nothing connected: the agents and their steps below are the page.
+	// Nothing connected: the agents and their steps above are the page.
 	if ( null !== rows && 0 === rows.length ) {
 		return null;
 	}
 
 	return (
-		<section className="saddle-soft-card saddle-apps">
-			<div className="saddle-soft-card__head">
-				<h2 className="saddle-soft-card__title">
+		<section className="saddle-block saddle-apps">
+			<div className="saddle-block__head">
+				<h2 className="saddle-block__title">
 					{ __( 'Connected', 'saddle' ) }
 				</h2>
 			</div>
 
-			<RowList loading={ null === rows } loadingRows={ 1 }>
+			{ failed && (
+				<Notice tone="danger">
+					{ __( 'Could not load agents.', 'saddle' ) }{ ' ' }
+					<Button variant="secondary" size="sm" onClick={ refresh }>
+						{ __( 'Try again', 'saddle' ) }
+					</Button>
+				</Notice>
+			) }
+
+			<RowList
+				hidden={ failed }
+				loading={ null === rows }
+				loadingRows={ 1 }
+			>
 				{ ( rows || [] ).map( ( c ) => (
 					<Row
 						key={ c.id }
-						icon={
-							<span
-								className={ `saddle-tile saddle-tile--${ appTone(
-									appOf( c )
-								) }` }
-								aria-hidden="true"
-							>
-								<AppLogo app={ appOf( c ) } />
-							</span>
-						}
+						icon={ <AppLogo app={ appOf( c ) } /> }
 						title={ nameOf( c ) }
 						description={
 							'admin' === roleOf( c, siteTier ) ? (
@@ -471,148 +457,6 @@ export default function Apps( {
 					/>
 				) ) }
 			</RowList>
-		</section>
-	);
-}
-
-/**
- * Connection details: the address, an endpoint test, the server health checks
- * and the request record. For troubleshooting, so it starts collapsed.
- */
-export function ConnectionDetails() {
-	const [ open, setOpen ] = useState( false );
-	const [ test, setTest ] = useState( null );
-
-	// Live round-trip against the MCP endpoint using the admin session. The
-	// adapter's HTTP transport requires an MCP session, so initialize first to
-	// get the Mcp-Session-Id, then list tools with it.
-	const runTest = () => {
-		setTest( { state: 'running' } );
-		const started = window.performance ? window.performance.now() : 0;
-		const accept = 'application/json, text/event-stream';
-		const elapsed = () =>
-			window.performance
-				? Math.round( window.performance.now() - started )
-				: null;
-
-		apiFetch( {
-			url: MCP_URL,
-			method: 'POST',
-			parse: false, // need the raw Response to read the session header
-			headers: { Accept: accept },
-			data: {
-				jsonrpc: '2.0',
-				id: 0,
-				method: 'initialize',
-				params: {
-					protocolVersion: '2025-11-25',
-					capabilities: {},
-					clientInfo: { name: 'Saddle Admin', version: '1' },
-				},
-			},
-		} )
-			.then( ( resp ) => {
-				const sid = resp.headers.get( 'Mcp-Session-Id' );
-				return resp.json().then( ( init ) => ( { sid, init } ) );
-			} )
-			.then( ( { sid, init } ) => {
-				if ( init && init.error ) {
-					throw new Error( init.error.message );
-				}
-				if ( ! sid ) {
-					setTest( { state: 'ok', count: null, ms: elapsed() } );
-					return;
-				}
-				return apiFetch( {
-					url: MCP_URL,
-					method: 'POST',
-					headers: { Accept: accept, 'Mcp-Session-Id': sid },
-					data: { jsonrpc: '2.0', id: 1, method: 'tools/list' },
-				} ).then( ( res ) => {
-					if ( res && res.error ) {
-						throw new Error( res.error.message );
-					}
-					const count =
-						res && res.result && Array.isArray( res.result.tools )
-							? res.result.tools.length
-							: null;
-					setTest( { state: 'ok', count, ms: elapsed() } );
-				} );
-			} )
-			.catch( ( e ) =>
-				setTest( { state: 'error', message: e.message } )
-			);
-	};
-
-	return (
-		<section className="saddle-section saddle-details">
-			<SectionHeader title={ __( 'Connection details', 'saddle' ) } />
-			<Collapsible
-				open={ open }
-				onOpenChange={ setOpen }
-				trigger={ __( 'Health and diagnostics', 'saddle' ) }
-			>
-				<div className="saddle-apps__advanced">
-					{ /* Label stacked ABOVE the control rather than ridden into
-					     the DS Snippet's inline label bar, which squeezed the
-					     title and the value into one short row. */ }
-					<div className="saddle-apps__field">
-						<span className="saddle-apps__fieldlabel">
-							{ __(
-								'Your site’s address for AI agents',
-								'saddle'
-							) }
-						</span>
-						<Snippet value={ MCP_URL } />
-					</div>
-					<div className="saddle-apps__test">
-						<Button
-							variant="secondary"
-							onClick={ runTest }
-							loading={ test && test.state === 'running' }
-							disabled={ test && test.state === 'running' }
-						>
-							{ __( 'Test the endpoint', 'saddle' ) }
-						</Button>
-						{ test && test.state === 'ok' && (
-							<Badge tone="success">
-								{ test.count !== null
-									? sprintf(
-											/* translators: 1: tool count, 2: milliseconds. */
-											__(
-												'%1$d tools · %2$dms',
-												'saddle'
-											),
-											test.count,
-											test.ms
-									  )
-									: `${ __( 'Responding', 'saddle' ) } · ${
-											test.ms
-									  }ms` }
-							</Badge>
-						) }
-						{ test && test.state === 'error' && (
-							<Badge tone="danger">{ test.message }</Badge>
-						) }
-					</div>
-					<ConnectionHealth />
-					<p className="saddle-apps__transport">
-						<span>{ __( 'Transport', 'saddle' ) }</span>
-						<HelpTip>
-							{ saddleData.adapter
-								? __(
-										'SaddleWP is using the MCP Adapter plugin, which is active on this site. It changes only how requests are carried, not your tools, access levels or approvals.',
-										'saddle'
-								  )
-								: __(
-										'SaddleWP speaks MCP itself, so there is nothing else to install. If you add the MCP Adapter plugin, SaddleWP uses it. Your tools, access levels and approvals stay the same.',
-										'saddle'
-								  ) }
-						</HelpTip>
-					</p>
-					<McpDiagnostics />
-				</div>
-			</Collapsible>
 		</section>
 	);
 }

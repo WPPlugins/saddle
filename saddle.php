@@ -3,7 +3,7 @@
  * Plugin Name:       SaddleWP – MCP Server to Build, Rank & Grow Your Site with Claude, ChatGPT & Cursor
  * Plugin URI:        https://saddle.to
  * Description:       The MCP server for WordPress. Claude, ChatGPT or Cursor build pages, fix SEO and run updates on your site. Each agent starts read-only.
- * Version:           1.7.10
+ * Version:           1.8.0
  * Requires at least: 6.9
  * Requires PHP:      7.4
  * Author:            PlugPress
@@ -18,7 +18,7 @@
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'SADDLE_VERSION', '1.7.10' );
+define( 'SADDLE_VERSION', '1.8.0' );
 define( 'SADDLE_FILE', __FILE__ );
 define( 'SADDLE_DIR', plugin_dir_path( __FILE__ ) );
 define( 'SADDLE_URL', plugin_dir_url( __FILE__ ) );
@@ -178,7 +178,9 @@ require_once SADDLE_DIR . 'includes/verify/class-saddle-verify.php';
 require_once SADDLE_DIR . 'includes/class-saddle-capabilities.php';
 require_once SADDLE_DIR . 'includes/class-saddle-access.php';
 require_once SADDLE_DIR . 'includes/class-saddle-run-without-asking.php';
+require_once SADDLE_DIR . 'includes/class-saddle-secrets.php';
 require_once SADDLE_DIR . 'includes/class-saddle-approval.php';
+require_once SADDLE_DIR . 'includes/class-saddle-approval-count.php';
 require_once SADDLE_DIR . 'includes/class-saddle-records.php';
 require_once SADDLE_DIR . 'includes/class-saddle-context.php';
 require_once SADDLE_DIR . 'includes/class-saddle-context-bundle.php';
@@ -402,6 +404,8 @@ final class Saddle {
 		Saddle_Access::register();
 		// Run without asking, per agent: the clean-up for a deleted key.
 		Saddle_Run_Without_Asking::register();
+		// The count of changes waiting for the owner, for the menu: its clean-up.
+		Saddle_Approval_Count::register();
 		add_action( 'rest_api_init', array( 'Saddle_Connections_REST', 'register_routes' ) );
 		add_action( 'rest_api_init', array( 'Saddle_Approvals_REST', 'register_routes' ) );
 		add_action( 'rest_api_init', array( 'Saddle_Tool_Modes_REST', 'register_routes' ) );
@@ -731,7 +735,8 @@ plugpress_insight(
 		'name'    => 'SaddleWP',
 		'version' => SADDLE_VERSION,
 		'page'    => 'saddle',
-		// Overview's and the add-ons' first card; not on the welcome.
-		'slot'    => '.saddle-app .pp-content:has(> .saddle-tabpane)',
+		// The last block of Overview (#474), drawn once the page is: not on
+		// the welcome, not on other SaddleWP pages.
+		'slot'    => '.saddle-app .saddle-home__insight',
 	)
 );

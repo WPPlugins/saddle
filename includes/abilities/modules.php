@@ -17,7 +17,7 @@ function saddle_register_module_abilities() {
 		'saddle/list-modules',
 		array(
 			'label'               => __( 'List SaddleWP pages and modules', 'saddle' ),
-			'description'         => __( 'Lists every page of the owner\'s SaddleWP admin (Overview, Context, Agent setup, Logs, Settings) and every installed SaddleWP module (for example Analytics), in menu order: Overview, the modules, Context, Agent setup, Logs, Settings. Each entry has a one-sentence "summary" you can repeat to the owner, its "state" and status "line" where a module reports one, setup progress with each unfinished task, the "admin_url" of the page, of each tab and of each page inside a tab ("subtabs"), how many tools it owns and how many of those you can call now, and which of its settings you may change ("agent_writable"). Use it first when the owner asks what is installed, what is left to set up, or where something lives. When you point the owner somewhere, give them the "admin_url" instead of describing clicks. Read-only. A SaddleWP module is an add-on plugin with its own page in the SaddleWP menu, such as Analytics; it is not a Divi module or a block on a page, which the saddle-divi-* and block tools handle.', 'saddle' ),
+			'description'         => __( 'Lists every page of the owner\'s SaddleWP admin (Overview, Agent setup, Context, Logs, Settings) and every installed SaddleWP module (for example Analytics), in menu order: Overview, Agent setup, the modules, Context, Logs, Settings. Each entry has a one-sentence "summary" you can repeat to the owner, its "state" and status "line" where a module reports one, setup progress with each unfinished task, the "admin_url" of the page, of each tab and of each page inside a tab ("subtabs"), how many tools it owns and how many of those you can call now, and which of its settings you may change ("agent_writable"). Use it first when the owner asks what is installed, what is left to set up, or where something lives. When you point the owner somewhere, give them the "admin_url" instead of describing clicks. Read-only. A SaddleWP module is an add-on plugin with its own page in the SaddleWP menu, such as Analytics; it is not a Divi module or a block on a page, which the saddle-divi-* and block tools handle.', 'saddle' ),
 			'category'            => 'saddle',
 			'input_schema'        => array(
 				'type'       => 'object',
@@ -211,8 +211,8 @@ class Saddle_Module_Abilities {
 				'action'  => 'update-module-settings',
 				'target'  => $scope,
 				// Bind every value: a preview for one set of values must not
-				// confirm into another.
-				'bind'    => substr( hash( 'sha256', wp_json_encode( $clean ) ), 0, 16 ),
+				// confirm into another. A keyed hash, as a value can be a secret.
+				'bind'    => Saddle_Secrets::bind( $clean ),
 				'summary' => sprintf(
 					/* translators: 1: module name, 2: the changes, in words. */
 					__( 'Change %1$s settings: %2$s.', 'saddle' ),
@@ -281,15 +281,14 @@ class Saddle_Module_Abilities {
 	 * @return array[]
 	 */
 	public static function context_section( $sections ) {
-		$areas = Saddle_Modules::areas();
-		$pages = array( $areas['home']['title'] );
-		foreach ( Saddle_Modules::modules() as $module ) {
-			$pages[] = $module['title'];
+		// In menu order, without what no agent reads about: Get Premium and
+		// the Analytics placeholder (#373), as in Saddle_Modules_View::all().
+		$pages = array();
+		foreach ( Saddle_Modules::areas() as $key => $area ) {
+			if ( 'plans' !== $key && empty( $area['placeholder'] ) ) {
+				$pages[] = $area['title'];
+			}
 		}
-		$pages[] = $areas['context']['title'];
-		$pages[] = $areas['connections']['title'];
-		$pages[] = $areas['logs']['title'];
-		$pages[] = $areas['settings']['title'];
 
 		$sections[] = array(
 			'id'       => 'owner-admin',

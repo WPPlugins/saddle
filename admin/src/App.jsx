@@ -31,17 +31,17 @@ import {
 import { __, sprintf } from '@wordpress/i18n';
 import { api, saddleData } from './api';
 import FirstRun from './components/FirstRun';
-import Tour from './components/Tour';
 import AuthTrouble from './components/AuthTrouble';
 import Frame from './components/Frame';
 import { pickSlot } from './notices';
 import { canonicalSearch, drillHeader } from './frame-logic';
 import Screen, { ScreenSkeleton } from './screens';
-import { showFirstRun, tourDue } from './onboarding-logic';
+import { showFirstRun } from './onboarding-logic';
 import {
 	areaUrl,
 	findArea,
 	legacyUrl,
+	movedSectionUrl,
 	readRoute,
 	routeUrl,
 	placeFor,
@@ -102,13 +102,13 @@ const setupAsk = () => {
 export default function App() {
 	const area = CURRENT;
 
-	// An old `page=saddle#connect` address: go where it lives now, once,
-	// before drawing anything.
+	// An old `page=saddle#connect` address, or Settings' old
+	// `&section=signin`: go where it lives now, once, before drawing anything.
 	const redirect = useMemo(
 		() =>
 			area.key === 'home'
 				? legacyUrl( AREAS, window.location.hash )
-				: null,
+				: movedSectionUrl( AREAS, area.key, window.location.search ),
 		[ area ]
 	);
 	useEffect( () => {
@@ -163,7 +163,6 @@ export default function App() {
 	const [ setupForced, setSetupForced ] = useState(
 		() => CURRENT.key === 'home' && setupParams().has( 'setup' )
 	);
-	const [ tourDismissed, setTourDismissed ] = useState( false );
 	// Set when first run ends here, so a slow answer to an earlier step can
 	// never put it back on screen.
 	const finishedHere = useRef( false );
@@ -456,11 +455,6 @@ export default function App() {
 		setTab( 'overview' );
 	};
 
-	const finishTour = () => {
-		setTourDismissed( true );
-		sendOnboarding( { event: 'tour.done' } );
-	};
-
 	const togglePause = () => {
 		const next = ! paused;
 		setPausing( true );
@@ -628,21 +622,14 @@ export default function App() {
 						tier={ tier }
 						caps={ caps }
 						clients={ clients }
-						paused={ paused }
-						pausing={ pausing }
 						setupFocus={ setupFocus }
 						onSetupFocus={ setSetupFocus }
 						openConnect={ openConnect }
 						refreshClients={ refreshClients }
 						removeClient={ removeClient }
-						onTogglePause={ togglePause }
 						loadCaps={ loadCaps }
 					/>
 				</div>
-				{ area.key === 'home' &&
-					'overview' === tab &&
-					! tourDismissed &&
-					tourDue( onboarding ) && <Tour onFinish={ finishTour } /> }
 			</Frame>
 		);
 	}

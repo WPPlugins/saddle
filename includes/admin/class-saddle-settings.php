@@ -11,9 +11,9 @@ defined( 'ABSPATH' ) || exit;
  * Registers the Saddle menu and its pages, and enqueues the built React assets
  * onto them.
  *
- * Saddle is one top-level menu. Every page is a submenu under it: Home, the
- * installed modules, Agent setup, Services, Context and Settings (see
- * Saddle_Modules). The submenu picks the page. Every page has a header whose
+ * Saddle is one top-level menu. Every page is a submenu under it: Overview,
+ * Agent setup, the installed modules, Context, Logs, Settings and Get Premium
+ * (see Saddle_Modules). The submenu picks the page. Every page has a header whose
  * breadcrumb reads "Saddle / Page". A module's page adds a left sidebar of
  * its sections (`&tab=`) and, in a section with pages, an icon tab row
  * (`&sub=`); a drill-in (`&view=`) opens one item (planning/MODULE-LAYOUT.md).
@@ -31,6 +31,8 @@ class Saddle_Settings {
 	 * the menu exists before a sibling plugin adds to it at the default 10.
 	 */
 	public static function register_menu() {
+		$bubble = self::waiting_bubble( self::waiting_count() );
+
 		add_menu_page(
 			__( 'SaddleWP', 'saddle' ),
 			__( 'SaddleWP', 'saddle' ),
@@ -41,6 +43,7 @@ class Saddle_Settings {
 			// PlugPress ecosystem menu band (see @plugpress/ui php/menu-positions.php).
 			'58.20'
 		);
+		self::add_bubble_to_menu( $bubble );
 
 		self::$hooks = array();
 		foreach ( Saddle_Modules::areas() as $key => $area ) {
@@ -51,12 +54,14 @@ class Saddle_Settings {
 			// The first submenu shares the menu's slug, which is what renames
 			// WordPress's automatic "Saddle" item to "Home". WordPress prints a
 			// submenu title as HTML (wp-admin/menu-header.php), so the label is
-			// escaped here. Labels only, no icons (#369).
+			// escaped here. Labels only, no icons (#369). Overview's count
+			// bubble can ride in its title: WordPress names a submenu page's
+			// hook after its slug and the top-level menu, never its own title.
 			$hook = add_submenu_page(
 				self::PAGE_SLUG,
 				/* translators: %s: page name, such as Overview or MCP. */
 				sprintf( __( '%s ‹ SaddleWP', 'saddle' ), $area['title'] ),
-				self::menu_title( $key, $area ),
+				self::menu_title( $key, $area ) . ( 'home' === $key ? $bubble : '' ),
 				$area['capability'],
 				$area['slug'],
 				array( __CLASS__, 'render_page' )
@@ -68,6 +73,83 @@ class Saddle_Settings {
 		}
 
 		add_action( 'in_admin_header', array( __CLASS__, 'setup_notice_quarantine' ) );
+	}
+
+	/**
+	 * Put the count bubble after the SaddleWP item's title in the menu, once
+	 * the item is registered. Never in add_menu_page()'s title: WordPress
+	 * names the hook and screen of every page under the menu after that title
+	 * (`$admin_page_hooks`), so they would change with the count, and only
+	 * while something waits. WordPress prints the title as HTML, so the name
+	 * is escaped here; the bubble is built from escaped parts.
+	 *
+	 * @param string $bubble Markup from waiting_bubble(), or ''.
+	 */
+	private static function add_bubble_to_menu( $bubble ) {
+		global $menu;
+
+		if ( '' === $bubble || ! is_array( $menu ) ) {
+			return;
+		}
+
+		foreach ( $menu as $position => $item ) {
+			if ( isset( $item[0], $item[2] ) && self::PAGE_SLUG === $item[2] ) {
+				$menu[ $position ][0] = esc_html( $item[0] ) . $bubble; // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Our own item's label, after WordPress has named its hooks.
+				return;
+			}
+		}
+	}
+
+	/**
+	 * How many changes wait for the owner's OK, for the menu, or 0 for
+	 * someone who cannot open SaddleWP's pages: they never see the menu, so
+	 * nothing is counted for them.
+	 *
+	 * @return int
+	 */
+	private static function waiting_count() {
+		if ( ! current_user_can( 'manage_options' ) || ! class_exists( 'Saddle_Approval_Count' ) ) {
+			return 0;
+		}
+
+		return Saddle_Approval_Count::get();
+	}
+
+	/**
+	 * WordPress's own count bubble, as on Comments, for the SaddleWP menu and
+	 * its Overview item while changes wait for the owner's OK (#476). Nothing
+	 * at zero.
+	 *
+	 * Two details differ from Comments' markup, both found on a real site.
+	 * `update-plugins` beside `awaiting-mod`, as WooCommerce's menu does:
+	 * WordPress darkens only an `update-plugins` bubble on the open menu of a
+	 * page with a submenu, so without it the bubble is blue on blue on
+	 * SaddleWP's own pages in the default "Modern" colours. And the number's
+	 * class is not `pending-count`: the Comments screen and the Dashboard's
+	 * Activity box add to or take from every `span.pending-count` on the page
+	 * when a comment is approved, which would change this count too.
+	 *
+	 * @param int $count How many wait.
+	 * @return string Markup, with a space before it, or ''.
+	 */
+	public static function waiting_bubble( $count ) {
+		$count = absint( $count );
+		if ( $count < 1 ) {
+			return '';
+		}
+
+		return sprintf(
+			' <span class="awaiting-mod update-plugins count-%1$d"><span class="saddle-waiting-count" aria-hidden="true">%2$s</span><span class="screen-reader-text">%3$s</span></span>',
+			$count,
+			esc_html( number_format_i18n( $count ) ),
+			esc_html(
+				sprintf(
+					/* translators: %d: how many changes wait for the owner's OK. */
+					_n( '%d change is waiting for your OK.', '%d changes are waiting for your OK.', $count, 'saddle' ),
+					$count
+				)
+			)
+		);
 	}
 
 	/**
@@ -93,14 +175,15 @@ class Saddle_Settings {
 	}
 
 	/**
-	 * The Saddle menu's order (Fahim, 2026-10-23): Overview, the modules
-	 * (Analytics first), then Context, Agent setup, Logs, Settings and Get Premium. A
-	 * plain list with no dividing line; only Get Premium carries an icon, its crown.
+	 * The Saddle menu's order (#489, 2026-12-06): Overview, Agent setup, the
+	 * modules (Analytics first), then Context, Logs, Settings and Get
+	 * Premium, as Saddle_Modules::areas() lists them. A plain list with no
+	 * dividing line; only Get Premium carries an icon, its crown.
 	 *
-	 * A sibling that adds its own submenu (Saddle Rank does, at priority 20)
-	 * lands after whatever is already there, so the order is settled once
-	 * every plugin has had its turn: Core's first pages lead, Core's last
-	 * pages close, and everything else keeps its order between them.
+	 * A plugin that adds its own submenu item at a later priority lands
+	 * after whatever is already there, so the order is settled once every
+	 * plugin has had its turn: Core's first pages and Analytics lead, Core's
+	 * last pages close, and everything else keeps its order between them.
 	 */
 	public static function order_submenu() {
 		global $submenu;
@@ -110,8 +193,11 @@ class Saddle_Settings {
 		}
 
 		$areas = Saddle_Modules::areas();
-		$lead  = array( $areas['home']['slug'] );
-		$close = array( $areas['context']['slug'], $areas['connections']['slug'], $areas['logs']['slug'], $areas['settings']['slug'] );
+		$lead  = array( $areas['home']['slug'], $areas['connections']['slug'] );
+		if ( isset( $areas['analytics'] ) ) {
+			$lead[] = $areas['analytics']['slug'];
+		}
+		$close = array( $areas['context']['slug'], $areas['logs']['slug'], $areas['settings']['slug'] );
 		if ( isset( $areas['plans'] ) ) {
 			$close[] = $areas['plans']['slug'];
 		}
@@ -467,7 +553,7 @@ class Saddle_Settings {
 			$asset = require $asset_php;
 		} else {
 			$asset = array(
-				'dependencies' => array( 'react', 'react-dom', 'wp-element', 'wp-api-fetch', 'wp-i18n' ),
+				'dependencies' => array( 'react', 'react-dom', 'react-jsx-runtime', 'wp-api-fetch', 'wp-element', 'wp-hooks', 'wp-i18n' ),
 				'version'      => SADDLE_VERSION,
 			);
 		}
@@ -569,9 +655,13 @@ class Saddle_Settings {
 					// Where WordPress itself lists these credentials — linked
 					// from the Connect tab for transparency.
 					'profileUrl'    => esc_url_raw( admin_url( 'profile.php#application-passwords-section' ) ),
-					// Settings → Permalinks: a SaddleWP account needs pretty
+					// Settings → Permalinks: a Saddle account needs pretty
 					// permalinks, and the welcome links straight there (#432).
 					'permalinksUrl' => esc_url_raw( admin_url( 'options-permalink.php' ) ),
+					// The roles' names and hints, weakest first: Agent setup's
+					// access list and the welcome read them here, the Allow
+					// screen reads the same source (Saddle_Access).
+					'roles'         => Saddle_Access::choices(),
 					// Offered when the dashboard's own REST calls come back 401 —
 					// one cause is simply an expired session, and signing in again
 					// is the whole fix. Returns to this screen afterwards.
