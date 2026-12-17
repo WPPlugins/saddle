@@ -34,8 +34,8 @@ class Saddle_Settings {
 		$bubble = self::waiting_bubble( self::waiting_count() );
 
 		add_menu_page(
-			__( 'SaddleWP', 'saddle' ),
-			__( 'SaddleWP', 'saddle' ),
+			__( 'Saddle', 'saddle' ),
+			__( 'Saddle', 'saddle' ),
 			'manage_options',
 			self::PAGE_SLUG,
 			array( __CLASS__, 'render_page' ),
@@ -60,7 +60,7 @@ class Saddle_Settings {
 			$hook = add_submenu_page(
 				self::PAGE_SLUG,
 				/* translators: %s: page name, such as Overview or MCP. */
-				sprintf( __( '%s ‹ SaddleWP', 'saddle' ), $area['title'] ),
+				sprintf( __( '%s ‹ Saddle', 'saddle' ), $area['title'] ),
 				self::menu_title( $key, $area ) . ( 'home' === $key ? $bubble : '' ),
 				$area['capability'],
 				$area['slug'],
@@ -76,7 +76,7 @@ class Saddle_Settings {
 	}
 
 	/**
-	 * Put the count bubble after the SaddleWP item's title in the menu, once
+	 * Put the count bubble after the Saddle item's title in the menu, once
 	 * the item is registered. Never in add_menu_page()'s title: WordPress
 	 * names the hook and screen of every page under the menu after that title
 	 * (`$admin_page_hooks`), so they would change with the count, and only
@@ -102,7 +102,7 @@ class Saddle_Settings {
 
 	/**
 	 * How many changes wait for the owner's OK, for the menu, or 0 for
-	 * someone who cannot open SaddleWP's pages: they never see the menu, so
+	 * someone who cannot open Saddle's pages: they never see the menu, so
 	 * nothing is counted for them.
 	 *
 	 * @return int
@@ -116,7 +116,7 @@ class Saddle_Settings {
 	}
 
 	/**
-	 * WordPress's own count bubble, as on Comments, for the SaddleWP menu and
+	 * WordPress's own count bubble, as on Comments, for the Saddle menu and
 	 * its Overview item while changes wait for the owner's OK (#476). Nothing
 	 * at zero.
 	 *
@@ -124,7 +124,7 @@ class Saddle_Settings {
 	 * `update-plugins` beside `awaiting-mod`, as WooCommerce's menu does:
 	 * WordPress darkens only an `update-plugins` bubble on the open menu of a
 	 * page with a submenu, so without it the bubble is blue on blue on
-	 * SaddleWP's own pages in the default "Modern" colours. And the number's
+	 * Saddle's own pages in the default "Modern" colours. And the number's
 	 * class is not `pending-count`: the Comments screen and the Dashboard's
 	 * Activity box add to or take from every `span.pending-count` on the page
 	 * when a comment is approved, which would change this count too.
@@ -176,14 +176,16 @@ class Saddle_Settings {
 
 	/**
 	 * The Saddle menu's order (#489, 2026-12-06): Overview, Agent setup, the
-	 * modules (Analytics first), then Context, Logs, Settings and Get
-	 * Premium, as Saddle_Modules::areas() lists them. A plain list with no
-	 * dividing line; only Get Premium carries an icon, its crown.
+	 * modules other plugins still register (an older Saddle Analytics
+	 * first), then Context, Logs, Settings and Get Premium, as
+	 * Saddle_Modules::areas() lists them. A plain list with no dividing
+	 * line; only Get Premium carries an icon, its crown.
 	 *
 	 * A plugin that adds its own submenu item at a later priority lands
 	 * after whatever is already there, so the order is settled once every
-	 * plugin has had its turn: Core's first pages and Analytics lead, Core's
-	 * last pages close, and everything else keeps its order between them.
+	 * plugin has had its turn: Core's first pages (and an older Analytics)
+	 * lead, Core's last pages close, and everything else keeps its order
+	 * between them.
 	 */
 	public static function order_submenu() {
 		global $submenu;
@@ -230,7 +232,8 @@ class Saddle_Settings {
 	 * (`page=saddle-connections&tab=permissions`) goes to Agent setup, once,
 	 * before anything is drawn. Services was a page until #369: WordPress
 	 * refuses an address it no longer knows before `admin_init`, so this also
-	 * runs on `admin_page_access_denied` and sends it to Settings.
+	 * runs on `admin_page_access_denied` and sends it to Settings. The same
+	 * catches Analytics' and Rank's old addresses while they are not on.
 	 */
 	public static function redirect_legacy() {
 		// phpcs:disable WordPress.Security.NonceVerification.Recommended -- Reading which page was asked for; nothing is changed.
@@ -261,6 +264,16 @@ class Saddle_Settings {
 		// switches are on Settings now.
 		if ( 'saddle-services' === $page ) {
 			return add_query_arg( 'section', 'services', Saddle_Modules::url( 'settings' ) );
+		}
+
+		// Saddle's menu had an Analytics page until 2026-12-16 (#373), and
+		// Saddle Rank's page was in it too. Both add-ons have their own menu
+		// now; while one is not on, its old address goes to Overview, which
+		// offers it.
+		if ( in_array( $page, array( 'saddle-analytics', 'saddle-rank' ), true )
+			&& function_exists( 'menu_page_url' )
+			&& '' === menu_page_url( $page, false ) ) {
+			return Saddle_Modules::url( 'home' );
 		}
 
 		return '';
@@ -455,6 +468,8 @@ class Saddle_Settings {
 				'summary' => isset( $area['summary'] ) ? $area['summary'] : '',
 				'content' => isset( $area['content'] ) ? $area['content'] : '',
 				'layout'  => $area['layout'],
+				// The module asked Core to draw its settings gear (#503).
+				'gear'    => ! empty( $area['settings_gear'] ),
 				'tabs'    => $tabs,
 			);
 		}
@@ -463,30 +478,39 @@ class Saddle_Settings {
 	}
 
 	/**
-	 * Saddle Analytics, for the welcome's question and Home's Add-ons (#367):
-	 * whether it is on, installed but off, or missing, and whether this owner
-	 * may add it from Saddle's pages.
+	 * Saddle Analytics, for the welcome's question and Overview's install row
+	 * (#367): whether it is on, installed but off, or missing, and whether
+	 * this owner may add it from Saddle's pages. Never offered while
+	 * `saddle_show_analytics_offer` says no (Saddle_Modules::offers_analytics()).
 	 *
+	 * @param array $addons The add-ons that named themselves (Saddle_Addons::all()).
 	 * @return array See addon_offer().
 	 */
-	private static function analytics_offer() {
-		return self::addon_offer( 'saddle-analytics' );
+	private static function analytics_offer( array $addons = array() ) {
+		$offer = self::addon_offer( 'saddle-analytics', isset( $addons['analytics'] ) );
+		if ( ! Saddle_Modules::offers_analytics() ) {
+			$offer['canAdd'] = false;
+		}
+
+		return $offer;
 	}
 
 	/**
 	 * Saddle Rank, offered the same way as Saddle Analytics (#409).
 	 *
+	 * @param array $addons The add-ons that named themselves (Saddle_Addons::all()).
 	 * @return array See addon_offer().
 	 */
-	private static function rank_offer() {
-		return self::addon_offer( 'saddle-rank' );
+	private static function rank_offer( array $addons = array() ) {
+		return self::addon_offer( 'saddle-rank', isset( $addons['rank'] ) );
 	}
 
 	/**
-	 * One first-party add-on, for the welcome's question and Home's Add-ons:
-	 * whether it is on, installed but off, or missing, and whether this owner
-	 * may add it from Saddle's pages. Only Saddle's own add-ons are offered,
-	 * each by its fixed slug.
+	 * One first-party add-on, for the welcome's question and Overview's
+	 * install row: whether it is on, installed but off, or missing, and
+	 * whether this owner may add it from Saddle's pages. Only Saddle's own
+	 * add-ons are offered, each by its fixed slug. One that named itself
+	 * through `saddle_addons` is on, wherever its folder is.
 	 *
 	 * The page adds it through WordPress's own plugins REST endpoint
 	 * (`POST /wp/v2/plugins`), signed in as the owner, exactly as the block
@@ -495,15 +519,16 @@ class Saddle_Settings {
 	 * reach that route. Never offered on a network, where installing is the
 	 * network admin's.
 	 *
-	 * @param string $slug The add-on's folder and main file, such as `saddle-rank`.
+	 * @param string $slug   The add-on's folder and main file, such as `saddle-rank`.
+	 * @param bool   $listed Whether it named itself through `saddle_addons`.
 	 * @return array { state: active|inactive|missing, canAdd: bool, url: string, manualUrl: string }
 	 */
-	private static function addon_offer( $slug ) {
+	private static function addon_offer( $slug, $listed = false ) {
 		$file = $slug . '/' . $slug . '.php';
 		if ( ! function_exists( 'is_plugin_active' ) ) {
 			require_once ABSPATH . 'wp-admin/includes/plugin.php';
 		}
-		if ( is_plugin_active( $file ) ) {
+		if ( $listed || is_plugin_active( $file ) ) {
 			$state = 'active';
 		} elseif ( file_exists( WP_PLUGIN_DIR . '/' . $file ) ) {
 			$state = 'inactive';
@@ -567,7 +592,7 @@ class Saddle_Settings {
 				function () {
 					if ( get_current_screen() && false !== strpos( get_current_screen()->id, self::PAGE_SLUG ) ) {
 						echo '<div class="notice notice-warning"><p>';
-						echo esc_html__( 'SaddleWP: the admin UI has not been built yet. Run "npm install && npm run build" in the plugin folder.', 'saddle' );
+						echo esc_html__( 'Saddle: the admin UI has not been built yet. Run "npm install && npm run build" in the plugin folder.', 'saddle' );
 						echo '</p></div>';
 					}
 				},
@@ -625,6 +650,10 @@ class Saddle_Settings {
 				return $classes . ' pp-scope saddle-admin-page';
 			}
 		);
+
+		// Each add-on works out its own status line, so the filter runs only
+		// on Overview, the one page that shows it.
+		$addons = 'home' === $area ? Saddle_Addons::all() : array();
 
 		wp_add_inline_script(
 			'saddle-admin',
@@ -690,10 +719,14 @@ class Saddle_Settings {
 					'areas'         => self::areas_for_app(),
 					// The notices for this page and tab, most severe first.
 					'notices'       => Saddle_Notices::for_screen( 'saddle', $area . '/' . $tab ),
-					// Saddle Analytics: on, off or missing, and whether this
-					// owner may add it here (the welcome, Home's Add-ons).
-					'analytics'     => self::analytics_offer(),
-					'rank'          => self::rank_offer(),
+					// The add-ons with a page of their own (`saddle_addons`),
+					// read only for Overview, which lists them.
+					'addons'        => Saddle_Addons::for_app( $addons ),
+					// Saddle Analytics and Saddle Rank: on, off or missing,
+					// and whether this owner may add them here (the welcome,
+					// Overview).
+					'analytics'     => self::analytics_offer( $addons ),
+					'rank'          => self::rank_offer( $addons ),
 				)
 			) . ';',
 			'before'
